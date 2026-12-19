@@ -265,3 +265,81 @@ test("clampPreviewHeight clamps non-finite, small, and huge values", () => {
   expect(clampPreviewHeight(320.2)).toBe(321);
   expect(clampPreviewHeight(999999)).toBe(HTML_PREVIEW_MAX_HEIGHT);
 });
+
+test("buildHtmlPreviewSrcDoc lets a preview taller than the height cap scroll inside the frame", () => {
+  const srcDoc = buildHtmlPreviewSrcDoc("<p>tall</p>", {
+    frameId: "f",
+    theme: "dark",
+  });
+  const bodyRule = srcDoc.match(/\nbody \{[^}]*\}/)?.[0] ?? "";
+  expect(bodyRule).toContain("overflow-y: auto;");
+  expect(srcDoc).not.toContain("overflow-y: hidden");
+});
+
+test("the srcDoc theme listener applies themes only from the parent window", () => {
+  const srcDoc = buildHtmlPreviewSrcDoc("<p>x</p>", {
+    frameId: "f",
+    theme: "dark",
+  });
+  const script = srcDoc.match(
+    /<script data-pulldash-bridge>([\s\S]*?)<\/script>/
+  )![1];
+
+  // Run the real bridge script against stub window/document objects.
+  const parent = { postMessage() {} };
+  let onMessage: (event: unknown) => void = () => {};
+  const attrs: Record<string, string> = {};
+  const window = {
+    parent,
+    addEventListener(type: string, fn: (event: unknown) => void) {
+      if (type === "message") onMessage = fn;
+    },
+  };
+  const document = {
+    body: null,
+    getElementById: () => null,
+    documentElement: {
+      setAttribute: (k: string, v: string) => (attrs[k] = v),
+      classList: { toggle() {} },
+    },
+  };
+  new Function(
+    "window",
+    "document",
+    "requestAnimationFrame",
+    "ResizeObserver",
+    "MutationObserver",
+    script
+  )(window, document, () => {}, undefined, undefined);
+
+  const data = { type: HTML_PREVIEW_THEME_EVENT, frameId: "f", theme: "light" };
+  onMessage({ source: { postMessage() {} }, data });
+  expect(attrs["data-theme"]).toBeUndefined();
+  onMessage({ source: parent, data });
+  expect(attrs["data-theme"]).toBe("light");
+});
+
+test("extractHtmlPreviewSegments resolves a reference link defined after a preview block", () => {
+  const segments = extractHtmlPreviewSegments(
+    [
+      "See [the spec][spec].",
+      "",
+      "```html-preview",
+      "<p>x</p>",
+      "```",
+      "",
+      "[spec]: https://example.com/spec",
+      "",
+      "```md",
+      "[not-a-def]: https://example.com/code",
+      "```",
+    ].join("\n")
+  );
+  const markdown = segments.filter((s) => s.type === "markdown");
+  expect(markdown).toHaveLength(2);
+  for (const segment of markdown) {
+    expect(segment.content).toContain("[spec]: https://example.com/spec");
+  }
+  // A definition-like line inside a code fence is code, not a definition.
+  expect(markdown[0].content).not.toContain("[not-a-def]");
+});

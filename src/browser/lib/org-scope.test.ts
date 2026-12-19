@@ -4,26 +4,26 @@ import {
   buildScopedRepoSearchQuery,
   buildScopedSearchQueries,
   filtersInScope,
+  isPRInAllowedOrgs,
   isRepoInAllowedOrgs,
-  parseAllowedOrgs,
   resolveServerScope,
   showPRListSkeleton,
 } from "./org-scope";
-
-test("parseAllowedOrgs trims, deduplicates, and ignores invalid entries", () => {
-  expect(parseAllowedOrgs(undefined)).toEqual([]);
-  expect(parseAllowedOrgs("")).toEqual([]);
-  expect(parseAllowedOrgs("  acme, @ACME, beta-org , bad/org ")).toEqual([
-    "acme",
-    "beta-org",
-  ]);
-});
 
 test("isRepoInAllowedOrgs matches owner case-insensitively and allows all when unscoped", () => {
   expect(isRepoInAllowedOrgs("anyone/repo", [])).toBe(true);
   expect(isRepoInAllowedOrgs("acme/app", ["acme"])).toBe(true);
   expect(isRepoInAllowedOrgs("ACME/app", ["acme"])).toBe(true);
   expect(isRepoInAllowedOrgs("other/app", ["acme"])).toBe(false);
+});
+
+test("isPRInAllowedOrgs hides a PR whose repository_url can't be parsed when scoped", () => {
+  const url = "https://api.github.com/repos/ACME/app";
+  expect(isPRInAllowedOrgs(url, ["acme"])).toBe(true);
+  expect(isPRInAllowedOrgs(url, ["beta"])).toBe(false);
+  expect(isPRInAllowedOrgs("not-a-repo-url", ["acme"])).toBe(false);
+  expect(isPRInAllowedOrgs(undefined, ["acme"])).toBe(false);
+  expect(isPRInAllowedOrgs("not-a-repo-url", [])).toBe(true);
 });
 
 test("buildScopedSearchQueries injects org qualifiers and enables all mode when scoped", () => {
@@ -92,10 +92,15 @@ test("buildScopedRepoSearchQuery scopes repo search to allowed orgs", () => {
 });
 
 test("resolveServerScope fails closed except when the endpoint is absent", () => {
-  expect(resolveServerScope(200, { allowedOrgs: ["acme", "", 3] })).toEqual({
+  expect(resolveServerScope(200, { allowedOrgs: ["acme"] })).toEqual({
     status: "ready",
     allowedOrgs: ["acme"],
   });
+  // Any invalid entry is an error, never filtered away (which could leave
+  // none and read as unscoped).
+  for (const bad of [[""], [3], ["acme", "bad/org"]]) {
+    expect(resolveServerScope(200, { allowedOrgs: bad }).status).toBe("error");
+  }
   expect(resolveServerScope(200, { allowedOrgs: [] })).toEqual({
     status: "ready",
     allowedOrgs: [],

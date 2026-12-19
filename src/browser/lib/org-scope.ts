@@ -4,28 +4,7 @@
 // Allows self-hosted Pulldash instances (via PULLDASH_ORGS) to restrict
 // PR search queries, repo search, and displayed PRs to specific GitHub orgs.
 
-/**
- * Parse a comma/whitespace-separated list of org names into deduplicated,
- * trimmed org slugs (preserving original casing, deduplicating case-insensitively).
- */
-export function parseAllowedOrgs(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  const seen = new Set<string>();
-  const result: string[] = [];
-
-  for (const part of raw.split(/[,\s]+/)) {
-    const cleaned = part.trim().replace(/^@/, "");
-    if (!cleaned) continue;
-    // Basic GitHub org/owner slug characters only
-    if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/.test(cleaned)) continue;
-    const key = cleaned.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(cleaned);
-  }
-
-  return result;
-}
+import { isOrgSlug } from "@/api/allowed-orgs";
 
 /**
  * Returns true if `ownerOrFullName` (either "owner" or "owner/repo") belongs
@@ -39,6 +18,20 @@ export function isRepoInAllowedOrgs(
   const owner = ownerOrFullName.split("/")[0]?.trim().toLowerCase();
   if (!owner) return false;
   return allowedOrgs.some((org) => org.toLowerCase() === owner);
+}
+
+/**
+ * Whether a search result PR, by its `repository_url`
+ * (`https://api.github.com/repos/<owner>/<repo>`), is in `allowedOrgs`. When
+ * scoped, a URL whose owner can't be read is out of scope: fail closed.
+ */
+export function isPRInAllowedOrgs(
+  repositoryUrl: string | null | undefined,
+  allowedOrgs: string[]
+): boolean {
+  if (allowedOrgs.length === 0) return true;
+  const owner = repositoryUrl?.match(/\/repos\/([^/]+)\/[^/]+/)?.[1];
+  return owner ? isRepoInAllowedOrgs(owner, allowedOrgs) : false;
 }
 
 /**
@@ -272,12 +265,15 @@ export function resolveServerScope(
   if (!Array.isArray(orgs)) {
     return { status: "error", message: "/api/config returned invalid data" };
   }
-  return {
-    status: "ready",
-    allowedOrgs: orgs.filter(
-      (o): o is string => typeof o === "string" && o.length > 0
-    ),
-  };
+  // Every entry must be an org slug: dropping a bad one could leave none,
+  // which reads as unscoped.
+  if (!orgs.every(isOrgSlug)) {
+    return {
+      status: "error",
+      message: "/api/config returned an invalid org name",
+    };
+  }
+  return { status: "ready", allowedOrgs: orgs };
 }
 
 /**

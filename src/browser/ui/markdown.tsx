@@ -379,11 +379,12 @@ export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
     return () => window.removeEventListener("message", handleMessage);
   }, [frameId]);
 
-  // Sync theme changes live without reloading iframe state
-  useEffect(() => {
-    const target = iframeRef.current?.contentWindow;
-    if (!target) return;
-    target.postMessage(
+  // Sync theme changes live without reloading iframe state. Collapsing or
+  // viewing source unmounts the iframe, which reloads with the initial theme;
+  // a message posted before its bridge script runs is lost, so post again on
+  // load.
+  const postTheme = useCallback(() => {
+    iframeRef.current?.contentWindow?.postMessage(
       {
         type: HTML_PREVIEW_THEME_EVENT,
         frameId,
@@ -391,7 +392,8 @@ export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
       },
       "*"
     );
-  }, [effectiveTheme, frameId, showSource, collapsed]);
+  }, [effectiveTheme, frameId]);
+  useEffect(postTheme, [postTheme]);
 
   const handleToggleTheme = useCallback(() => {
     setThemeOverride((prev) => {
@@ -479,6 +481,7 @@ export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
             sandbox={HTML_PREVIEW_SANDBOX}
             referrerPolicy="no-referrer"
             srcDoc={srcDoc}
+            onLoad={postTheme}
             className="block w-full border-0 bg-transparent"
             style={{ height: `${height}px` }}
           />

@@ -334,7 +334,45 @@ export function extractHtmlPreviewSegments(
     }
   }
 
-  return segments;
+  return shareLinkReferenceDefinitions(segments);
+}
+
+const LINK_REFERENCE_DEFINITION = /^ {0,3}\[[^\]]+\]:\s*\S/;
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
+
+/**
+ * Each markdown segment renders on its own, so a reference link
+ * (`[text][ref]`) in one segment wouldn't see a `[ref]: url` defined in
+ * another. Append every segment's definitions (outside code fences) to each
+ * segment: they render nothing, and the first definition of a label wins.
+ */
+function shareLinkReferenceDefinitions(
+  segments: MarkdownSegment[]
+): MarkdownSegment[] {
+  const definitions: string[] = [];
+  for (const segment of segments) {
+    if (segment.type !== "markdown") continue;
+    let fence: string | null = null;
+    for (const line of segment.content.split("\n")) {
+      const open = line.match(FENCE_OPEN)?.[1];
+      if (fence) {
+        if (open && open[0] === fence[0] && open.length >= fence.length) {
+          fence = null;
+        }
+      } else if (open) {
+        fence = open;
+      } else if (LINK_REFERENCE_DEFINITION.test(line)) {
+        definitions.push(line);
+      }
+    }
+  }
+  if (definitions.length === 0) return segments;
+  const suffix = "\n\n" + definitions.join("\n");
+  return segments.map((segment) =>
+    segment.type === "markdown"
+      ? { ...segment, content: segment.content + suffix }
+      : segment
+  );
 }
 
 /**
@@ -433,7 +471,9 @@ body {
   background: transparent;
   color: inherit;
   overflow-x: auto;
-  overflow-y: hidden;
+  /* Below the height cap the frame fits its content, so nothing scrolls;
+     above it, this (propagated to the viewport) lets the reader scroll. */
+  overflow-y: auto;
 }
 #__pulldash_preview_root__ {
   display: flow-root;
@@ -480,7 +520,9 @@ function buildBridgeScript(frameId: string): string {
   }
 
   window.addEventListener("message", function (event) {
-    var data = event && event.data;
+    // Only Pulldash (the parent) sets the theme, not other frames or the page.
+    if (!event || event.source !== window.parent) return;
+    var data = event.data;
     if (!data || data.type !== ${themeEvent} || data.frameId !== frameId) return;
     var theme = data.theme === "light" ? "light" : "dark";
     var el = document.documentElement;

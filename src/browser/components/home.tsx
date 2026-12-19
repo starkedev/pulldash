@@ -57,6 +57,7 @@ import {
   buildScopedRepoSearchQuery,
   buildScopedSearchQueries,
   filtersInScope,
+  isPRInAllowedOrgs,
   isRepoInAllowedOrgs,
   resolveServerScope,
   showPRListSkeleton,
@@ -332,10 +333,9 @@ export function Home() {
   // Convenience accessors (also filter client-side by allowedOrgs as defense-in-depth)
   const prs = useMemo(() => {
     if (allowedOrgs.length === 0) return prList.items;
-    return prList.items.filter((pr) => {
-      const repoInfo = extractRepoFromUrl(pr.repository_url);
-      return repoInfo ? isRepoInAllowedOrgs(repoInfo.owner, allowedOrgs) : true;
-    });
+    return prList.items.filter((pr) =>
+      isPRInAllowedOrgs(pr.repository_url, allowedOrgs)
+    );
   }, [prList.items, allowedOrgs]);
   const loadingPrs = prList.loading || !serverConfigLoaded;
   const totalCount =

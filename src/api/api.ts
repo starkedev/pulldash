@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { parseAllowedOrgs } from "@/browser/lib/org-scope";
+import { parseAllowedOrgs } from "./allowed-orgs";
 
 // ============================================================================
 // GitHub OAuth App Configuration
@@ -13,7 +13,8 @@ const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || "Ov23ct2e5eDCkITh5xlh";
 // Note: Client secret would be added here for OAuth web flow in the future
 // const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET;
 
-// Optional org scope for self-hosted instances (e.g. PULLDASH_ORGS=my-org)
+// Optional org scope for self-hosted instances (e.g. PULLDASH_ORGS=my-org).
+// An invalid value throws here, stopping startup rather than running unscoped.
 const ALLOWED_ORGS = parseAllowedOrgs(process.env.PULLDASH_ORGS);
 
 // ============================================================================
