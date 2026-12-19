@@ -45,6 +45,14 @@ import {
   type PRSearchResult,
 } from "../contexts/github";
 import { useAuth } from "../contexts/auth";
+import {
+  addRepoFilter,
+  ALL_REPOS_KEY,
+  DEFAULT_CONFIG,
+  type FilterConfig,
+  type FilterMode,
+  type RepoFilter,
+} from "../lib/filter-config";
 
 // ============================================================================
 // Types
@@ -63,32 +71,6 @@ interface SearchResult {
   } | null;
 }
 
-// Filter mode type
-type FilterMode =
-  | "review-requested"
-  | "reviewed"
-  | "authored"
-  | "authored-by"
-  | "involves"
-  | "all";
-
-// Special constant for "All Repos" global filter
-const ALL_REPOS_KEY = "__all_repos__";
-
-// Repository with its filter mode
-interface RepoFilter {
-  name: string;
-  mode: FilterMode;
-  authoredBy?: string; // Username for "authored-by" filter mode
-  enabled?: boolean; // Whether the filter is active (defaults to true)
-}
-
-// Filter configuration stored in localStorage
-interface FilterConfig {
-  repos: RepoFilter[];
-  state: "open" | "closed" | "all";
-}
-
 // Check if a filter is the special "All Repos" filter
 function isAllReposFilter(filter: RepoFilter): boolean {
   return filter.name === ALL_REPOS_KEY;
@@ -99,12 +81,6 @@ function isAllReposFilter(filter: RepoFilter): boolean {
 // ============================================================================
 
 const STORAGE_KEY = "pulldash_filter_config";
-
-const DEFAULT_CONFIG: FilterConfig = {
-  // Default to showing review requests across all repos
-  repos: [{ name: ALL_REPOS_KEY, mode: "review-requested" }],
-  state: "open",
-};
 
 function getFilterConfig(): FilterConfig {
   try {
@@ -415,13 +391,7 @@ export function Home() {
   }, [github, searchQuery]);
 
   const handleAddRepo = useCallback((fullName: string) => {
-    setConfig((prev) => {
-      if (prev.repos.some((r) => r.name === fullName)) return prev;
-      return {
-        ...prev,
-        repos: [...prev.repos, { name: fullName, mode: "review-requested" }],
-      };
-    });
+    setConfig((prev) => addRepoFilter(prev, fullName));
     setSearchQuery("");
     setSearchResults([]);
   }, []);
