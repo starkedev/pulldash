@@ -53,6 +53,16 @@ import {
   type FilterMode,
   type RepoFilter,
 } from "../lib/filter-config";
+import {
+  buildScopedRepoSearchQuery,
+  buildScopedSearchQueries,
+  filtersInScope,
+  isPRInAllowedOrgs,
+  isRepoInAllowedOrgs,
+  resolveServerScope,
+  showPRListSkeleton,
+  type ServerScope,
+} from "../lib/org-scope";
 
 // ============================================================================
 // Types
@@ -119,101 +129,11 @@ function saveFilterConfig(config: FilterConfig): void {
 // Query Builder
 // ============================================================================
 
-function getModeFilter(mode: FilterMode, authoredBy?: string): string {
-  switch (mode) {
-    case "review-requested":
-      return "review-requested:@me";
-    case "reviewed":
-      return "reviewed-by:@me";
-    case "authored":
-      return "author:@me";
-    case "authored-by":
-      return authoredBy ? `author:${authoredBy}` : "";
-    case "involves":
-      return "involves:@me";
-    default:
-      return "";
-  }
-}
-
-// Build queries grouped by mode (GitHub doesn't support per-repo qualifiers with OR)
-// Multiple repo: qualifiers act as OR, but user filters apply to all repos
-function buildSearchQueries(config: FilterConfig): string[] {
-  // Filter out disabled repos (enabled defaults to true if not specified)
-  const enabledRepos = config.repos.filter((r) => r.enabled !== false);
-
-  if (enabledRepos.length === 0) {
-    return [];
-  }
-
-  const stateFilter =
-    config.state === "open"
-      ? "is:open"
-      : config.state === "closed"
-        ? "is:closed"
-        : "";
-
-  const queries: string[] = [];
-
-  // Separate "All Repos" filters from specific repo filters
-  const allReposFilters = enabledRepos.filter(isAllReposFilter);
-  const specificRepos = enabledRepos.filter((r) => !isAllReposFilter(r));
-
-  // Handle "All Repos" global filters (one query per mode)
-  for (const filter of allReposFilters) {
-    const parts = ["is:pr", "archived:false"];
-    if (stateFilter) parts.push(stateFilter);
-    const modeFilter = getModeFilter(filter.mode, filter.authoredBy);
-    if (modeFilter) parts.push(modeFilter);
-    // Note: "all" mode on All Repos would be too broad, so we skip it
-    // Also skip "authored-by" without a username
-    if (
-      filter.mode !== "all" &&
-      !(filter.mode === "authored-by" && !filter.authoredBy)
-    ) {
-      queries.push(parts.join(" "));
-    }
-  }
-
-  // Group specific repos by mode+authoredBy (for authored-by, different authors need separate queries)
-  if (specificRepos.length > 0) {
-    // Use a composite key: mode + authoredBy for authored-by mode
-    const byModeKey = new Map<
-      string,
-      { mode: FilterMode; authoredBy?: string; repos: string[] }
-    >();
-    for (const repo of specificRepos) {
-      const key =
-        repo.mode === "authored-by"
-          ? `${repo.mode}:${repo.authoredBy || ""}`
-          : repo.mode;
-      const existing = byModeKey.get(key);
-      if (existing) {
-        existing.repos.push(repo.name);
-      } else {
-        byModeKey.set(key, {
-          mode: repo.mode,
-          authoredBy: repo.authoredBy,
-          repos: [repo.name],
-        });
-      }
-    }
-
-    for (const [, { mode, authoredBy, repos }] of byModeKey) {
-      // Skip authored-by without a username
-      if (mode === "authored-by" && !authoredBy) continue;
-
-      const parts = ["is:pr", "archived:false"];
-      if (stateFilter) parts.push(stateFilter);
-      // Multiple repo: qualifiers act as OR
-      parts.push(...repos.map((r) => `repo:${r}`));
-      const modeFilter = getModeFilter(mode, authoredBy);
-      if (modeFilter) parts.push(modeFilter);
-      queries.push(parts.join(" "));
-    }
-  }
-
-  return queries;
+function buildSearchQueries(
+  config: FilterConfig,
+  allowedOrgs: string[] = []
+): string[] {
+  return buildScopedSearchQueries(config, allowedOrgs);
 }
 
 // ============================================================================
@@ -309,6 +229,47 @@ export function Home() {
   const prList = usePRList();
   const { fetchPRList, refreshPRList } = usePRListActions();
 
+  // Runtime org scope from self-hosted server (/api/config)
+  // Fails closed: searches stay paused until the scope is known.
+  const [serverScope, setServerScope] = useState<ServerScope>({
+    status: "loading",
+  });
+  const [scopeAttempt, setScopeAttempt] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setServerScope({ status: "loading" });
+    (async () => {
+      let scope: ServerScope;
+      try {
+        const res = await fetch("/api/config");
+        const isJson = (res.headers.get("content-type") ?? "").includes("json");
+        if (res.ok && !isJson) {
+          const html = await res.text().catch(() => "");
+          scope = resolveServerScope(res.status, null, {
+            redirected: res.redirected,
+            html,
+          });
+        } else {
+          const body = res.ok ? await res.json().catch(() => null) : null;
+          scope = resolveServerScope(res.status, body);
+        }
+      } catch {
+        scope = resolveServerScope(null, null);
+      }
+      if (!cancelled) setServerScope(scope);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [scopeAttempt]);
+
+  const serverConfigLoaded = serverScope.status === "ready";
+  const allowedOrgs = useMemo(
+    () => (serverScope.status === "ready" ? serverScope.allowedOrgs : []),
+    [serverScope]
+  );
+
   // Filter config
   const [config, setConfig] = useState<FilterConfig>(getFilterConfig);
 
@@ -321,8 +282,15 @@ export function Home() {
   const [page, setPage] = useState(1);
   const perPage = 30;
 
-  // Build queries from config (one per mode group)
-  const searchQueries = useMemo(() => buildSearchQueries(config), [config]);
+  // Build queries from config (one per mode group), scoped to allowedOrgs if configured
+  const reposInScope = useMemo(
+    () => filtersInScope(config.repos, allowedOrgs),
+    [config.repos, allowedOrgs]
+  );
+  const searchQueries = useMemo(
+    () => buildSearchQueries(config, allowedOrgs),
+    [config, allowedOrgs]
+  );
 
   // Save config to localStorage whenever it changes
   useEffect(() => {
@@ -330,10 +298,15 @@ export function Home() {
   }, [config]);
 
   // Fetch PRs when queries or page changes (or when GitHub becomes ready)
+  // Wait for serverConfigLoaded so org-scoped deployments never fire unscoped queries.
   // Skip if anonymous and queries use @me (requires authentication)
   const queriesRequireAuth = searchQueries.some((q) => q.includes("@me"));
   useEffect(() => {
-    if (githubReady && !(isAnonymous && queriesRequireAuth)) {
+    if (
+      serverConfigLoaded &&
+      githubReady &&
+      !(isAnonymous && queriesRequireAuth)
+    ) {
       fetchPRList(searchQueries, page, perPage);
     }
   }, [
@@ -341,6 +314,7 @@ export function Home() {
     searchQueries,
     page,
     perPage,
+    serverConfigLoaded,
     githubReady,
     isAnonymous,
     queriesRequireAuth,
@@ -356,39 +330,52 @@ export function Home() {
     document.title = isAuthenticated ? "Home · Pulldash" : "Pulldash";
   }, [isAuthenticated]);
 
-  // Convenience accessors
-  const prs = prList.items;
-  const loadingPrs = prList.loading;
-  const totalCount = prList.totalCount;
+  // Convenience accessors (also filter client-side by allowedOrgs as defense-in-depth)
+  const prs = useMemo(() => {
+    if (allowedOrgs.length === 0) return prList.items;
+    return prList.items.filter((pr) =>
+      isPRInAllowedOrgs(pr.repository_url, allowedOrgs)
+    );
+  }, [prList.items, allowedOrgs]);
+  const loadingPrs = prList.loading || !serverConfigLoaded;
+  const totalCount =
+    allowedOrgs.length > 0 && prs.length !== prList.items.length
+      ? prs.length
+      : prList.totalCount;
 
   // Search repositories with debounce
+  // Waits for the org scope, and drops responses from superseded searches so a
+  // stale result can never overwrite a newer (or better-scoped) one.
   useEffect(() => {
-    if (!github || !searchQuery.trim()) {
+    if (!github || !serverConfigLoaded || !searchQuery.trim()) {
       setSearchResults([]);
       return;
     }
 
+    let cancelled = false;
     const timeout = setTimeout(async () => {
       setSearching(true);
       try {
-        let query = searchQuery.trim();
-        const slashMatch = query.match(/^([^/\s]+)\/([^/\s]+)$/);
-        if (slashMatch) {
-          const [, org, name] = slashMatch;
-          query = `org:${org} ${name}`;
-        }
-
+        const query = buildScopedRepoSearchQuery(searchQuery, allowedOrgs);
         const data = await github.searchRepos(query);
-        setSearchResults(data.items || []);
+        if (cancelled) return;
+        const items = (data.items || []).filter((repo) =>
+          isRepoInAllowedOrgs(repo.full_name, allowedOrgs)
+        );
+        setSearchResults(items);
       } catch (e) {
-        console.error("Failed to search repos:", e);
+        if (!cancelled) console.error("Failed to search repos:", e);
       } finally {
-        setSearching(false);
+        if (!cancelled) setSearching(false);
       }
     }, 300);
 
-    return () => clearTimeout(timeout);
-  }, [github, searchQuery]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timeout);
+      setSearching(false);
+    };
+  }, [github, serverConfigLoaded, searchQuery, allowedOrgs]);
 
   const handleAddRepo = useCallback((fullName: string) => {
     setConfig((prev) => addRepoFilter(prev, fullName));
@@ -502,22 +489,28 @@ export function Home() {
 
           {/* Repo Chips with Mode Dropdowns */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {config.repos.length === 0 && (
+            {reposInScope.length === 0 && (
               <span className="text-xs text-muted-foreground">
                 Add a filter to get started →
               </span>
             )}
-            {config.repos.map((repo) => {
+            {reposInScope.map((repo) => {
               const isAllRepos = isAllReposFilter(repo);
               const modeOption = MODE_OPTIONS.find(
                 (m) => m.value === repo.mode
               )!;
               const isOpen = openRepoDropdown === repo.name;
               const isEnabled = repo.enabled !== false;
-              // For "All Repos", exclude the "All PRs" mode since it would be too broad
-              const availableModes = isAllRepos
-                ? MODE_OPTIONS.filter((m) => m.value !== "all")
-                : MODE_OPTIONS;
+              // For unscoped "All Repos", exclude "All PRs" (too broad across all of GitHub);
+              // when scoped via PULLDASH_ORGS, "All PRs" is scoped to those org(s) and allowed.
+              const availableModes =
+                isAllRepos && allowedOrgs.length === 0
+                  ? MODE_OPTIONS.filter((m) => m.value !== "all")
+                  : MODE_OPTIONS;
+              const allReposLabel =
+                allowedOrgs.length > 0
+                  ? `${allowedOrgs.join(", ")} · ${modeOption.label}`
+                  : modeOption.label;
 
               return (
                 <div key={repo.name} className="relative">
@@ -595,7 +588,7 @@ export function Home() {
                         !isEnabled && "line-through"
                       )}
                     >
-                      {isAllRepos ? modeOption.label : repo.name}
+                      {isAllRepos ? allReposLabel : repo.name}
                     </span>
                     {repo.mode === "authored-by" && repo.authoredBy && (
                       <span
@@ -804,7 +797,11 @@ export function Home() {
                           type="text"
                           value={searchQuery}
                           onChange={(e) => setSearchQuery(e.target.value)}
-                          placeholder="Search repositories..."
+                          placeholder={
+                            allowedOrgs.length > 0
+                              ? `Search ${allowedOrgs.join(", ")} repos...`
+                              : "Search repositories..."
+                          }
                           className="w-full h-7 pl-7 pr-3 rounded-md border border-border bg-muted/50 text-xs placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-ring focus:border-transparent"
                           autoFocus
                         />
@@ -830,10 +827,14 @@ export function Home() {
                           </div>
                           <div className="flex-1 min-w-0">
                             <span className="font-medium text-xs">
-                              All Repos
+                              {allowedOrgs.length > 0
+                                ? `All ${allowedOrgs.join(", ")} Repos`
+                                : "All Repos"}
                             </span>
                             <span className="text-[10px] text-muted-foreground ml-1.5">
-                              PRs across all repositories
+                              {allowedOrgs.length > 0
+                                ? `PRs across ${allowedOrgs.join(", ")}`
+                                : "PRs across all repositories"}
                             </span>
                           </div>
                         </button>
@@ -945,8 +946,29 @@ export function Home() {
                   Sign in with GitHub
                 </button>
               </div>
-            ) : loadingPrs ||
-              (config.repos.length > 0 && prs.length === 0 && !prList.error) ? (
+            ) : serverScope.status === "error" ? (
+              <div className="flex flex-col items-center justify-center py-20 text-center">
+                <p className="text-lg font-medium text-destructive">
+                  Couldn't load this server's org scope
+                </p>
+                <p className="text-sm text-muted-foreground/70 mt-1 max-w-md">
+                  {serverScope.message}. PRs stay hidden until it loads.
+                </p>
+                <button
+                  onClick={() => setScopeAttempt((n) => n + 1)}
+                  className="flex items-center gap-2 px-4 py-2 mt-4 rounded-lg bg-foreground text-background font-medium text-sm hover:bg-foreground/90 transition-colors"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  Retry
+                </button>
+              </div>
+            ) : showPRListSkeleton({
+                loading: prList.loading,
+                scopeReady: serverConfigLoaded,
+                queryCount: searchQueries.length,
+                lastFetchedAt: prList.lastFetchedAt,
+                error: prList.error,
+              }) ? (
               <PRListSkeleton count={8} />
             ) : prs.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-20 text-center">
@@ -955,11 +977,13 @@ export function Home() {
                   No pull requests found
                 </p>
                 <p className="text-sm text-muted-foreground/70 mt-1 max-w-md">
-                  {config.repos.length === 0
-                    ? "Add a filter to get started"
-                    : config.repos.some(isAllReposFilter)
-                      ? "No PRs match your current filters"
-                      : "Try adjusting your filter settings"}
+                  {config.repos.length > 0 && reposInScope.length === 0
+                    ? `Your saved filters are outside ${allowedOrgs.join(", ")}. Add a filter for ${allowedOrgs.join(", ")} to get started`
+                    : config.repos.length === 0
+                      ? "Add a filter to get started"
+                      : config.repos.some(isAllReposFilter)
+                        ? "No PRs match your current filters"
+                        : "Try adjusting your filter settings"}
                 </p>
               </div>
             ) : (
