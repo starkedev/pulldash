@@ -5,6 +5,11 @@
 // PR search queries, repo search, and displayed PRs to specific GitHub orgs.
 
 import { isOrgSlug } from "@/api/allowed-orgs";
+import {
+  ALL_REPOS_KEY,
+  type FilterConfig,
+  type RepoFilter,
+} from "./filter-config";
 
 /**
  * Returns true if `ownerOrFullName` (either "owner" or "owner/repo") belongs
@@ -72,26 +77,6 @@ export function buildScopedRepoSearchQuery(
   return `${buildOrgQualifiers(allowedOrgs).join(" ")} ${trimmed}`;
 }
 
-export interface ScopedRepoFilter {
-  name: string;
-  mode:
-    | "review-requested"
-    | "reviewed"
-    | "authored"
-    | "authored-by"
-    | "involves"
-    | "all";
-  authoredBy?: string;
-  enabled?: boolean;
-}
-
-export interface ScopedFilterConfig {
-  repos: ScopedRepoFilter[];
-  state: "open" | "closed" | "all";
-}
-
-export const ALL_REPOS_KEY = "__all_repos__";
-
 /**
  * The saved repo filters that apply under `allowedOrgs`: "All Repos" always
  * does, a specific repo only when its owner is allowed. Filters saved before
@@ -106,10 +91,7 @@ export function filtersInScope<T extends { name: string }>(
   );
 }
 
-function getModeFilter(
-  mode: ScopedRepoFilter["mode"],
-  authoredBy?: string
-): string {
+function getModeFilter(mode: RepoFilter["mode"], authoredBy?: string): string {
   switch (mode) {
     case "review-requested":
       return "review-requested:@me";
@@ -132,7 +114,7 @@ function getModeFilter(
  * mode (every PR in the scoped org(s)).
  */
 export function buildScopedSearchQueries(
-  config: ScopedFilterConfig,
+  config: FilterConfig,
   allowedOrgs: string[] = []
 ): string[] {
   const enabledRepos = config.repos.filter((r) => r.enabled !== false);
@@ -169,7 +151,7 @@ export function buildScopedSearchQueries(
   if (specificRepos.length > 0) {
     const byModeKey = new Map<
       string,
-      { mode: ScopedRepoFilter["mode"]; authoredBy?: string; repos: string[] }
+      { mode: RepoFilter["mode"]; authoredBy?: string; repos: string[] }
     >();
     for (const repo of specificRepos) {
       const key =

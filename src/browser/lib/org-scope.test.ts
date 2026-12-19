@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
+import { ALL_REPOS_KEY } from "./filter-config";
 import {
-  ALL_REPOS_KEY,
   buildScopedRepoSearchQuery,
   buildScopedSearchQueries,
   filtersInScope,
