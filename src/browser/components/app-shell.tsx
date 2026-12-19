@@ -1,3 +1,5 @@
+import { useServerScope } from "../contexts/server-scope";
+import { reviewPath, reviewOwner } from "../lib/review-path";
 import { useCallback, useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import {
@@ -43,11 +45,13 @@ export function AppShell() {
   const { isAuthenticated } = useAuth();
   const params = useParams<{ owner: string; repo: string; number: string }>();
   const navigate = useNavigate();
+  const { defaultOwner } = useServerScope();
+
+  const owner = reviewOwner(params, defaultOwner);
 
   // URL is the source of truth - sync URL → Tab
   useEffect(() => {
-    if (params.owner && params.repo && params.number) {
-      const owner = params.owner;
+    if (owner && params.repo && params.number) {
       const repo = params.repo;
       const number = parseInt(params.number, 10);
       const expectedTabId = `pr-${owner}-${repo}-${number}`;
@@ -76,7 +80,7 @@ export function AppShell() {
         setActiveTab("home");
       }
     }
-  }, [params.owner, params.repo, params.number]);
+  }, [owner, params.repo, params.number]);
 
   // Navigate when clicking on a tab
   const handleTabSelect = useCallback(
@@ -89,10 +93,10 @@ export function AppShell() {
         tab.repo &&
         tab.number
       ) {
-        navigate(`/${tab.owner}/${tab.repo}/pull/${tab.number}`);
+        navigate(reviewPath(tab.owner, tab.repo, tab.number, defaultOwner));
       }
     },
-    [navigate]
+    [navigate, defaultOwner]
   );
 
   // Handle keyboard shortcuts for tab switching

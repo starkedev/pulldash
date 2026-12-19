@@ -1,3 +1,5 @@
+import { useServerScope } from "../contexts/server-scope";
+import { reviewPath } from "../lib/review-path";
 import {
   createContext,
   useContext,
@@ -195,7 +197,7 @@ export function TabProvider({ children }: TabProviderProps) {
       return state.tabs.find(
         (t) =>
           t.type === "pr-review" &&
-          t.owner === owner &&
+          t.owner?.toLowerCase() === owner.toLowerCase() &&
           t.repo === repo &&
           t.number === number
       );
@@ -226,6 +228,7 @@ export function TabProvider({ children }: TabProviderProps) {
 export function useOpenPRReviewTab() {
   const { openTab, getExistingPRTab, setActiveTab } = useTabContext();
   const navigate = useNavigate();
+  const { defaultOwner } = useServerScope();
 
   return useCallback(
     (owner: string, repo: string, number: number) => {
@@ -234,7 +237,7 @@ export function useOpenPRReviewTab() {
       if (existing) {
         setActiveTab(existing.id);
         // Navigate to the PR URL
-        navigate(`/${owner}/${repo}/pull/${number}`);
+        navigate(reviewPath(owner, repo, number, defaultOwner));
         return existing.id;
       }
 
@@ -250,10 +253,10 @@ export function useOpenPRReviewTab() {
       });
 
       // Navigate to the PR URL
-      navigate(`/${owner}/${repo}/pull/${number}`);
+      navigate(reviewPath(owner, repo, number, defaultOwner));
 
       return tabId;
     },
-    [openTab, getExistingPRTab, setActiveTab, navigate]
+    [openTab, getExistingPRTab, setActiveTab, navigate, defaultOwner]
   );
 }

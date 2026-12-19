@@ -1,3 +1,4 @@
+import { useServerScope } from "../contexts/server-scope";
 import { useState, useEffect, useCallback, useMemo } from "react";
 import {
   Search,
@@ -59,9 +60,7 @@ import {
   filtersInScope,
   isPRInAllowedOrgs,
   isRepoInAllowedOrgs,
-  resolveServerScope,
   showPRListSkeleton,
-  type ServerScope,
 } from "../lib/org-scope";
 
 // ============================================================================
@@ -229,41 +228,7 @@ export function Home() {
   const prList = usePRList();
   const { fetchPRList, refreshPRList } = usePRListActions();
 
-  // Runtime org scope from self-hosted server (/api/config)
-  // Fails closed: searches stay paused until the scope is known.
-  const [serverScope, setServerScope] = useState<ServerScope>({
-    status: "loading",
-  });
-  const [scopeAttempt, setScopeAttempt] = useState(0);
-
-  useEffect(() => {
-    let cancelled = false;
-    setServerScope({ status: "loading" });
-    (async () => {
-      let scope: ServerScope;
-      try {
-        const res = await fetch("/api/config");
-        const isJson = (res.headers.get("content-type") ?? "").includes("json");
-        if (res.ok && !isJson) {
-          const html = await res.text().catch(() => "");
-          scope = resolveServerScope(res.status, null, {
-            redirected: res.redirected,
-            html,
-          });
-        } else {
-          const body = res.ok ? await res.json().catch(() => null) : null;
-          scope = resolveServerScope(res.status, body);
-        }
-      } catch {
-        scope = resolveServerScope(null, null);
-      }
-      if (!cancelled) setServerScope(scope);
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [scopeAttempt]);
-
+  const { serverScope, retryScope } = useServerScope();
   const serverConfigLoaded = serverScope.status === "ready";
   const allowedOrgs = useMemo(
     () => (serverScope.status === "ready" ? serverScope.allowedOrgs : []),
@@ -955,7 +920,7 @@ export function Home() {
                   {serverScope.message}. PRs stay hidden until it loads.
                 </p>
                 <button
-                  onClick={() => setScopeAttempt((n) => n + 1)}
+                  onClick={retryScope}
                   className="flex items-center gap-2 px-4 py-2 mt-4 rounded-lg bg-foreground text-background font-medium text-sm hover:bg-foreground/90 transition-colors"
                 >
                   <RefreshCw className="w-4 h-4" />
