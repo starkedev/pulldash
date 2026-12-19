@@ -279,3 +279,20 @@ export function resolveServerScope(
     ),
   };
 }
+
+/**
+ * Whether the PR list shows its loading skeleton: while loading or waiting on
+ * the org scope, or before the first fetch for the current queries has
+ * finished. Never once a fetch has finished: an empty result (or no queries,
+ * when every saved filter is out of scope) shows the empty state instead.
+ */
+export function showPRListSkeleton(o: {
+  loading: boolean;
+  scopeReady: boolean;
+  queryCount: number;
+  lastFetchedAt: number | null;
+  error: string | null;
+}): boolean {
+  if (o.loading || !o.scopeReady) return true;
+  return o.queryCount > 0 && !o.lastFetchedAt && !o.error;
+}

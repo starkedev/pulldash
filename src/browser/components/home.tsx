@@ -59,6 +59,7 @@ import {
   filtersInScope,
   isRepoInAllowedOrgs,
   resolveServerScope,
+  showPRListSkeleton,
   type ServerScope,
 } from "../lib/org-scope";
 
@@ -961,10 +962,13 @@ export function Home() {
                   Retry
                 </button>
               </div>
-            ) : loadingPrs ||
-              (searchQueries.length > 0 &&
-                !prList.lastFetchedAt &&
-                !prList.error) ? (
+            ) : showPRListSkeleton({
+                loading: prList.loading,
+                scopeReady: serverConfigLoaded,
+                queryCount: searchQueries.length,
+                lastFetchedAt: prList.lastFetchedAt,
+                error: prList.error,
+              }) ? (
               <PRListSkeleton count={8} />
             ) : prs.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-20 text-center">

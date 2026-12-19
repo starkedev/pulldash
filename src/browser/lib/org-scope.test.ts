@@ -7,6 +7,7 @@ import {
   isRepoInAllowedOrgs,
   parseAllowedOrgs,
   resolveServerScope,
+  showPRListSkeleton,
 } from "./org-scope";
 
 test("parseAllowedOrgs trims, deduplicates, and ignores invalid entries", () => {
@@ -140,4 +141,24 @@ test("saved filters outside the allowed orgs drop out of scope and build no quer
     ALL_REPOS_KEY,
   ]);
   expect(filtersInScope(repos, [])).toEqual(repos);
+});
+
+test("showPRListSkeleton stops once a fetch finishes, even with no queries or results", () => {
+  const base = {
+    loading: false,
+    scopeReady: true,
+    queryCount: 0,
+    lastFetchedAt: 1,
+    error: null,
+  };
+  // Every saved filter out of scope: no queries, fetch done → empty state.
+  expect(showPRListSkeleton(base)).toBe(false);
+  // Queries with an empty result → empty state, not a skeleton.
+  expect(showPRListSkeleton({ ...base, queryCount: 2 })).toBe(false);
+  // Before the first fetch, while loading, or before the scope is known.
+  expect(
+    showPRListSkeleton({ ...base, queryCount: 2, lastFetchedAt: null })
+  ).toBe(true);
+  expect(showPRListSkeleton({ ...base, loading: true })).toBe(true);
+  expect(showPRListSkeleton({ ...base, scopeReady: false })).toBe(true);
 });
