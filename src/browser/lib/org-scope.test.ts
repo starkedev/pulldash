@@ -3,6 +3,7 @@ import {
   ALL_REPOS_KEY,
   buildScopedRepoSearchQuery,
   buildScopedSearchQueries,
+  filtersInScope,
   isRepoInAllowedOrgs,
   parseAllowedOrgs,
   resolveServerScope,
@@ -102,12 +103,41 @@ test("resolveServerScope fails closed except when the endpoint is absent", () =>
     status: "ready",
     allowedOrgs: [],
   });
-  expect(resolveServerScope(200, null, false)).toEqual({
-    status: "ready",
-    allowedOrgs: [],
-  });
+  // A static host's SPA fallback (Pulldash's own index.html) means no endpoint.
+  const appPage =
+    '<!doctype html><head><meta name="application-name" content="pulldash" /></head>';
+  expect(
+    resolveServerScope(200, null, { redirected: false, html: appPage })
+  ).toEqual({ status: "ready", allowedOrgs: [] });
+  // An auth proxy's login page, or any redirect, fails closed.
+  expect(
+    resolveServerScope(200, null, {
+      redirected: false,
+      html: "<html><title>Sign in</title></html>",
+    }).status
+  ).toBe("error");
+  expect(
+    resolveServerScope(200, null, { redirected: true, html: appPage }).status
+  ).toBe("error");
   expect(resolveServerScope(null, null).status).toBe("error");
   expect(resolveServerScope(503, null).status).toBe("error");
   expect(resolveServerScope(200, null).status).toBe("error");
   expect(resolveServerScope(200, { allowedOrgs: "acme" }).status).toBe("error");
+});
+
+test("saved filters outside the allowed orgs drop out of scope and build no queries", () => {
+  const repos = [
+    { name: "old-org/app", mode: "review-requested" as const },
+    { name: "other/lib", mode: "authored" as const },
+  ];
+  expect(filtersInScope(repos, ["acme"])).toEqual([]);
+  expect(buildScopedSearchQueries({ repos, state: "open" }, ["acme"])).toEqual(
+    []
+  );
+  // "All Repos" and allowed owners stay in scope; unscoped keeps everything.
+  const mixed = [...repos, { name: ALL_REPOS_KEY, mode: "all" as const }];
+  expect(filtersInScope(mixed, ["acme"]).map((r) => r.name)).toEqual([
+    ALL_REPOS_KEY,
+  ]);
+  expect(filtersInScope(repos, [])).toEqual(repos);
 });

@@ -99,6 +99,20 @@ export interface ScopedFilterConfig {
 
 export const ALL_REPOS_KEY = "__all_repos__";
 
+/**
+ * The saved repo filters that apply under `allowedOrgs`: "All Repos" always
+ * does, a specific repo only when its owner is allowed. Filters saved before
+ * scoping was configured can all fall outside it.
+ */
+export function filtersInScope<T extends { name: string }>(
+  repos: T[],
+  allowedOrgs: string[]
+): T[] {
+  return repos.filter(
+    (r) => r.name === ALL_REPOS_KEY || isRepoInAllowedOrgs(r.name, allowedOrgs)
+  );
+}
+
 function getModeFilter(
   mode: ScopedRepoFilter["mode"],
   authoredBy?: string
@@ -142,8 +156,8 @@ export function buildScopedSearchQueries(
   const queries: string[] = [];
 
   const allReposFilters = enabledRepos.filter((r) => r.name === ALL_REPOS_KEY);
-  const specificRepos = enabledRepos.filter(
-    (r) => r.name !== ALL_REPOS_KEY && isRepoInAllowedOrgs(r.name, allowedOrgs)
+  const specificRepos = filtersInScope(enabledRepos, allowedOrgs).filter(
+    (r) => r.name !== ALL_REPOS_KEY
   );
 
   for (const filter of allReposFilters) {
@@ -206,20 +220,41 @@ export type ServerScope =
   | { status: "ready"; allowedOrgs: string[] }
   | { status: "error"; message: string };
 
+/** Marker in Pulldash's own index.html (`<meta name="application-name" content="pulldash">`). */
+const APP_PAGE_MARKER =
+  /<meta\s+name=["']application-name["']\s+content=["']pulldash["']/i;
+
+/**
+ * A non-JSON `/api/config` response: whether fetch followed a redirect, and
+ * the page's HTML.
+ */
+export interface NonJsonResponse {
+  redirected: boolean;
+  html: string;
+}
+
 /**
  * Resolve `/api/config`'s response into a scope. `httpStatus` is null when
  * the request itself failed. Only a host without the endpoint means unscoped:
- * a 404, or a non-JSON 2xx (a static host's SPA fallback page). Any other
- * failure or malformed JSON body is an error.
+ * a 404, or a static host answering with Pulldash's own index.html (its SPA
+ * fallback), unredirected. Any other page — an auth proxy's login page, say —
+ * and any other failure or malformed JSON body is an error, so scoping fails
+ * closed.
  */
 export function resolveServerScope(
   httpStatus: number | null,
   body: unknown,
-  isJson = true
+  nonJson?: NonJsonResponse
 ): ServerScope {
   if (httpStatus === 404) return { status: "ready", allowedOrgs: [] };
-  if (httpStatus !== null && httpStatus >= 200 && httpStatus < 300 && !isJson) {
-    return { status: "ready", allowedOrgs: [] };
+  if (nonJson && httpStatus !== null && httpStatus >= 200 && httpStatus < 300) {
+    return !nonJson.redirected && APP_PAGE_MARKER.test(nonJson.html)
+      ? { status: "ready", allowedOrgs: [] }
+      : {
+          status: "error",
+          message:
+            "/api/config returned a page that isn't Pulldash (signed out of an auth proxy?)",
+        };
   }
   if (httpStatus === null) {
     return { status: "error", message: "Could not reach /api/config" };
