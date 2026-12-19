@@ -337,19 +337,23 @@ export function extractHtmlPreviewSegments(
   return shareLinkReferenceDefinitions(segments);
 }
 
-const LINK_REFERENCE_DEFINITION = /^ {0,3}\[[^\]]+\]:\s*\S/;
+// `[label]: destination`, not a footnote (`[^1]: text`).
+const LINK_REFERENCE_DEFINITION = /^ {0,3}\[(?!\^)[^\]]+\]:\s*\S/;
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
 
 /**
  * Each markdown segment renders on its own, so a reference link
  * (`[text][ref]`) in one segment wouldn't see a `[ref]: url` defined in
  * another. Append every segment's definitions (outside code fences) to each
- * segment: they render nothing, and the first definition of a label wins.
+ * segment: they render nothing, and the first definition of a label wins. A
+ * fence left open at a segment's end is closed first, or it would swallow the
+ * appended definitions as code.
  */
 function shareLinkReferenceDefinitions(
   segments: MarkdownSegment[]
 ): MarkdownSegment[] {
   const definitions: string[] = [];
+  const openFences = new Map<MarkdownSegment, string>();
   for (const segment of segments) {
     if (segment.type !== "markdown") continue;
     let fence: string | null = null;
@@ -365,14 +369,16 @@ function shareLinkReferenceDefinitions(
         definitions.push(line);
       }
     }
+    if (fence) openFences.set(segment, fence);
   }
   if (definitions.length === 0) return segments;
   const suffix = "\n\n" + definitions.join("\n");
-  return segments.map((segment) =>
-    segment.type === "markdown"
-      ? { ...segment, content: segment.content + suffix }
-      : segment
-  );
+  return segments.map((segment) => {
+    if (segment.type !== "markdown") return segment;
+    const fence = openFences.get(segment);
+    const content = fence ? `${segment.content}\n${fence}` : segment.content;
+    return { ...segment, content: content + suffix };
+  });
 }
 
 /**
@@ -471,9 +477,10 @@ body {
   background: transparent;
   color: inherit;
   overflow-x: auto;
-  /* Below the height cap the frame fits its content, so nothing scrolls;
-     above it, this (propagated to the viewport) lets the reader scroll. */
-  overflow-y: auto;
+  /* The bridge script switches this to auto once content is taller than the
+     frame's height cap. Below the cap the frame fits its content, and
+     measuring misses body margins, so auto would show a stray scrollbar. */
+  overflow-y: hidden;
 }
 #__pulldash_preview_root__ {
   display: flow-root;
@@ -492,7 +499,9 @@ function buildBridgeScript(frameId: string): string {
   return `<script data-pulldash-bridge>
 (function () {
   var frameId = ${safeFrameId};
+  var maxHeight = ${HTML_PREVIEW_MAX_HEIGHT};
   var lastHeight = -1;
+  var lastOverflow = "";
 
   function measureHeight() {
     var root = document.getElementById("__pulldash_preview_root__");
@@ -513,6 +522,13 @@ function buildBridgeScript(frameId: string): string {
 
   function postHeight() {
     var h = measureHeight();
+    // Past the cap the frame stops growing: let the reader scroll inside it.
+    // Set only on change, since the style write is itself a body mutation.
+    var overflow = h > maxHeight ? "auto" : "hidden";
+    if (document.body && overflow !== lastOverflow) {
+      lastOverflow = overflow;
+      document.body.style.overflowY = overflow;
+    }
     if (h > 0 && h !== lastHeight) {
       lastHeight = h;
       window.parent.postMessage({ type: ${resizeEvent}, frameId: frameId, height: h }, "*");

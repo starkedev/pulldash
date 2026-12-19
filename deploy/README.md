@@ -27,7 +27,7 @@ curl -fsS http://127.0.0.1:3002/api/health
 curl -fsS http://127.0.0.1:3002/api/config
 ```
 
-To restrict PR lists and repository search to one or more GitHub organizations (and unlock an org-wide **All PRs** filter), set `PULLDASH_ORGS=my-org` (comma-separated for multiple) in `~/.config/pulldash/env`.
+To restrict PR lists and repository search to one or more GitHub organizations (and unlock an org-wide **All PRs** filter), set `PULLDASH_ORGS=my-org` (comma-separated for multiple) in `~/.config/pulldash/env`. Pulldash refuses to start if any entry isn't a GitHub org name, rather than running unscoped.
 
 ## 3. User `systemd` + `cloudflared` (Cloudflare Access)
 

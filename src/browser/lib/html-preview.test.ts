@@ -266,17 +266,8 @@ test("clampPreviewHeight clamps non-finite, small, and huge values", () => {
   expect(clampPreviewHeight(999999)).toBe(HTML_PREVIEW_MAX_HEIGHT);
 });
 
-test("buildHtmlPreviewSrcDoc lets a preview taller than the height cap scroll inside the frame", () => {
-  const srcDoc = buildHtmlPreviewSrcDoc("<p>tall</p>", {
-    frameId: "f",
-    theme: "dark",
-  });
-  const bodyRule = srcDoc.match(/\nbody \{[^}]*\}/)?.[0] ?? "";
-  expect(bodyRule).toContain("overflow-y: auto;");
-  expect(srcDoc).not.toContain("overflow-y: hidden");
-});
-
-test("the srcDoc theme listener applies themes only from the parent window", () => {
+/** Run the real bridge script against stub window/document objects. */
+function runBridge(contentHeight: number) {
   const srcDoc = buildHtmlPreviewSrcDoc("<p>x</p>", {
     frameId: "f",
     theme: "dark",
@@ -284,11 +275,15 @@ test("the srcDoc theme listener applies themes only from the parent window", () 
   const script = srcDoc.match(
     /<script data-pulldash-bridge>([\s\S]*?)<\/script>/
   )![1];
-
-  // Run the real bridge script against stub window/document objects.
   const parent = { postMessage() {} };
   let onMessage: (event: unknown) => void = () => {};
   const attrs: Record<string, string> = {};
+  const body = {
+    style: {} as Record<string, string>,
+    scrollHeight: contentHeight,
+    offsetHeight: contentHeight,
+    getBoundingClientRect: () => ({ height: contentHeight }),
+  };
   const window = {
     parent,
     addEventListener(type: string, fn: (event: unknown) => void) {
@@ -296,7 +291,7 @@ test("the srcDoc theme listener applies themes only from the parent window", () 
     },
   };
   const document = {
-    body: null,
+    body,
     getElementById: () => null,
     documentElement: {
       setAttribute: (k: string, v: string) => (attrs[k] = v),
@@ -311,11 +306,22 @@ test("the srcDoc theme listener applies themes only from the parent window", () 
     "MutationObserver",
     script
   )(window, document, () => {}, undefined, undefined);
+  return { parent, attrs, body, sendMessage: (e: unknown) => onMessage(e) };
+}
 
+test("a preview scrolls inside the frame only once it is taller than the height cap", () => {
+  expect(runBridge(300).body.style.overflowY).toBe("hidden");
+  expect(runBridge(HTML_PREVIEW_MAX_HEIGHT + 1).body.style.overflowY).toBe(
+    "auto"
+  );
+});
+
+test("the srcDoc theme listener applies themes only from the parent window", () => {
+  const { parent, attrs, sendMessage } = runBridge(300);
   const data = { type: HTML_PREVIEW_THEME_EVENT, frameId: "f", theme: "light" };
-  onMessage({ source: { postMessage() {} }, data });
+  sendMessage({ source: { postMessage() {} }, data });
   expect(attrs["data-theme"]).toBeUndefined();
-  onMessage({ source: parent, data });
+  sendMessage({ source: parent, data });
   expect(attrs["data-theme"]).toBe("light");
 });
 
@@ -342,4 +348,24 @@ test("extractHtmlPreviewSegments resolves a reference link defined after a previ
   }
   // A definition-like line inside a code fence is code, not a definition.
   expect(markdown[0].content).not.toContain("[not-a-def]");
+});
+
+test("shared reference definitions skip footnotes and never land inside an unclosed fence", () => {
+  const segments = extractHtmlPreviewSegments(
+    [
+      "[a]: https://a.example",
+      "[^1]: A footnote.",
+      "",
+      "```html-preview",
+      "<p>x</p>",
+      "```",
+      "",
+      "````ts",
+      "const x = 1;",
+    ].join("\n")
+  );
+  const last = segments[segments.length - 1];
+  expect(last.type === "markdown" && last.content).toBe(
+    "\n````ts\nconst x = 1;\n````\n\n[a]: https://a.example"
+  );
 });
