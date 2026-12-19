@@ -5,6 +5,7 @@ import {
   buildScopedSearchQueries,
   isRepoInAllowedOrgs,
   parseAllowedOrgs,
+  resolveServerScope,
 } from "./org-scope";
 
 test("parseAllowedOrgs trims, deduplicates, and ignores invalid entries", () => {
@@ -86,4 +87,27 @@ test("buildScopedRepoSearchQuery scopes repo search to allowed orgs", () => {
   expect(buildScopedRepoSearchQuery("beta/pulldash", ["acme", "beta"])).toBe(
     "org:beta pulldash"
   );
+});
+
+test("resolveServerScope fails closed except when the endpoint is absent", () => {
+  expect(resolveServerScope(200, { allowedOrgs: ["acme", "", 3] })).toEqual({
+    status: "ready",
+    allowedOrgs: ["acme"],
+  });
+  expect(resolveServerScope(200, { allowedOrgs: [] })).toEqual({
+    status: "ready",
+    allowedOrgs: [],
+  });
+  expect(resolveServerScope(404, null)).toEqual({
+    status: "ready",
+    allowedOrgs: [],
+  });
+  expect(resolveServerScope(200, null, false)).toEqual({
+    status: "ready",
+    allowedOrgs: [],
+  });
+  expect(resolveServerScope(null, null).status).toBe("error");
+  expect(resolveServerScope(503, null).status).toBe("error");
+  expect(resolveServerScope(200, null).status).toBe("error");
+  expect(resolveServerScope(200, { allowedOrgs: "acme" }).status).toBe("error");
 });

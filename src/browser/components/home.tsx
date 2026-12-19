@@ -57,6 +57,8 @@ import {
   buildScopedRepoSearchQuery,
   buildScopedSearchQueries,
   isRepoInAllowedOrgs,
+  resolveServerScope,
+  type ServerScope,
 } from "../lib/org-scope";
 
 // ============================================================================
@@ -225,33 +227,38 @@ export function Home() {
   const { fetchPRList, refreshPRList } = usePRListActions();
 
   // Runtime org scope from self-hosted server (/api/config)
-  const [allowedOrgs, setAllowedOrgs] = useState<string[]>([]);
-  const [serverConfigLoaded, setServerConfigLoaded] = useState(false);
+  // Fails closed: searches stay paused until the scope is known.
+  const [serverScope, setServerScope] = useState<ServerScope>({
+    status: "loading",
+  });
+  const [scopeAttempt, setScopeAttempt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/config")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (cancelled) return;
-        if (data && Array.isArray(data.allowedOrgs)) {
-          setAllowedOrgs(
-            data.allowedOrgs.filter(
-              (o: unknown): o is string => typeof o === "string" && o.length > 0
-            )
-          );
-        }
-      })
-      .catch(() => {
-        // Static/Electron builds without /api/config stay unscoped
-      })
-      .finally(() => {
-        if (!cancelled) setServerConfigLoaded(true);
-      });
+    setServerScope({ status: "loading" });
+    (async () => {
+      let scope: ServerScope;
+      try {
+        const res = await fetch("/api/config");
+        const isJson = (res.headers.get("content-type") ?? "").includes("json");
+        const body =
+          res.ok && isJson ? await res.json().catch(() => null) : null;
+        scope = resolveServerScope(res.status, body, isJson);
+      } catch {
+        scope = resolveServerScope(null, null);
+      }
+      if (!cancelled) setServerScope(scope);
+    })();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [scopeAttempt]);
+
+  const serverConfigLoaded = serverScope.status === "ready";
+  const allowedOrgs = useMemo(
+    () => (serverScope.status === "ready" ? serverScope.allowedOrgs : []),
+    [serverScope]
+  );
 
   // Filter config
   const [config, setConfig] = useState<FilterConfig>(getFilterConfig);
@@ -324,30 +331,38 @@ export function Home() {
       : prList.totalCount;
 
   // Search repositories with debounce
+  // Waits for the org scope, and drops responses from superseded searches so a
+  // stale result can never overwrite a newer (or better-scoped) one.
   useEffect(() => {
-    if (!github || !searchQuery.trim()) {
+    if (!github || !serverConfigLoaded || !searchQuery.trim()) {
       setSearchResults([]);
       return;
     }
 
+    let cancelled = false;
     const timeout = setTimeout(async () => {
       setSearching(true);
       try {
         const query = buildScopedRepoSearchQuery(searchQuery, allowedOrgs);
         const data = await github.searchRepos(query);
+        if (cancelled) return;
         const items = (data.items || []).filter((repo) =>
           isRepoInAllowedOrgs(repo.full_name, allowedOrgs)
         );
         setSearchResults(items);
       } catch (e) {
-        console.error("Failed to search repos:", e);
+        if (!cancelled) console.error("Failed to search repos:", e);
       } finally {
-        setSearching(false);
+        if (!cancelled) setSearching(false);
       }
     }, 300);
 
-    return () => clearTimeout(timeout);
-  }, [github, searchQuery, allowedOrgs]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timeout);
+      setSearching(false);
+    };
+  }, [github, serverConfigLoaded, searchQuery, allowedOrgs]);
 
   const handleAddRepo = useCallback((fullName: string) => {
     setConfig((prev) => addRepoFilter(prev, fullName));
@@ -925,6 +940,22 @@ export function Home() {
                 >
                   <Github className="w-4 h-4" />
                   Sign in with GitHub
+                </button>
+              </div>
+            ) : serverScope.status === "error" ? (
+              <div className="flex flex-col items-center justify-center py-20 text-center">
+                <p className="text-lg font-medium text-destructive">
+                  Couldn't load this server's org scope
+                </p>
+                <p className="text-sm text-muted-foreground/70 mt-1 max-w-md">
+                  {serverScope.message}. PRs stay hidden until it loads.
+                </p>
+                <button
+                  onClick={() => setScopeAttempt((n) => n + 1)}
+                  className="flex items-center gap-2 px-4 py-2 mt-4 rounded-lg bg-foreground text-background font-medium text-sm hover:bg-foreground/90 transition-colors"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  Retry
                 </button>
               </div>
             ) : loadingPrs ||

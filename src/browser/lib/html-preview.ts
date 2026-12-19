@@ -530,18 +530,27 @@ export function buildHtmlPreviewSrcDoc(
   const baseStyles = buildBaseThemeStyles();
   const bridgeScript = buildBridgeScript(frameId);
 
+  // The trusted prefix (doctype, themed <html>, CSP, base styles) always comes
+  // before any author markup. Never search the author's HTML for an insertion
+  // point: a commented-out `<head>` or an early `<script src>` would escape the
+  // CSP. Author doctype/<html>/<head> tags that follow are ignored or merged by
+  // the HTML parser, and a second CSP can only tighten the policy.
+  const trustedPrefix = [
+    "<!doctype html>",
+    `<html lang="en" data-theme="${theme}" class="${theme}">`,
+    "<head>",
+    cspMeta,
+    '<meta charset="UTF-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
+    baseStyles,
+    "</head>",
+  ];
+
   const isFullDocument = /<!doctype\s+html|<html[\s>]/i.test(rawHtml);
 
   if (!isFullDocument) {
     return [
-      "<!doctype html>",
-      `<html lang="en" data-theme="${theme}" class="${theme}">`,
-      "<head>",
-      '<meta charset="UTF-8">',
-      '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
-      cspMeta,
-      baseStyles,
-      "</head>",
+      ...trustedPrefix,
       "<body>",
       `<div id="__pulldash_preview_root__">${rawHtml}</div>`,
       bridgeScript,
@@ -550,42 +559,7 @@ export function buildHtmlPreviewSrcDoc(
     ].join("\n");
   }
 
-  // Full HTML document: inject theme attributes on <html>, CSP + base styles in <head>,
-  // and resize bridge right before </body>.
-  let doc = rawHtml;
-
-  if (/<html\b[^>]*>/i.test(doc)) {
-    doc = doc.replace(/<html\b([^>]*)>/i, (_match, attrs: string) => {
-      let nextAttrs = attrs;
-      if (!/\bdata-theme\s*=/i.test(nextAttrs)) {
-        nextAttrs += ` data-theme="${theme}"`;
-      }
-      if (!/\bclass\s*=/i.test(nextAttrs)) {
-        nextAttrs += ` class="${theme}"`;
-      }
-      return `<html${nextAttrs}>`;
-    });
-  }
-
-  const headInject = `${cspMeta}\n${baseStyles}`;
-  if (/<head\b[^>]*>/i.test(doc)) {
-    doc = doc.replace(/<head\b[^>]*>/i, (match) => `${match}\n${headInject}`);
-  } else if (/<html\b[^>]*>/i.test(doc)) {
-    doc = doc.replace(
-      /<html\b[^>]*>/i,
-      (match) => `${match}\n<head>\n${headInject}\n</head>`
-    );
-  } else {
-    doc = `<head>\n${headInject}\n</head>\n${doc}`;
-  }
-
-  if (/<\/body>/i.test(doc)) {
-    doc = doc.replace(/<\/body>/i, `${bridgeScript}\n</body>`);
-  } else if (/<\/html>/i.test(doc)) {
-    doc = doc.replace(/<\/html>/i, `${bridgeScript}\n</html>`);
-  } else {
-    doc = `${doc}\n${bridgeScript}`;
-  }
-
-  return doc;
+  // Full document: appended as-is after the trusted head; the bridge goes last,
+  // which the parser places inside <body> even after `</html>`.
+  return [...trustedPrefix, rawHtml, bridgeScript].join("\n");
 }

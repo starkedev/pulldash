@@ -195,3 +195,52 @@ export function buildScopedSearchQueries(
 
   return queries;
 }
+
+/**
+ * Org scope as reported by the self-hosted server's `GET /api/config`.
+ * `error` must block PR/repo searches: failing open would show PRs from
+ * orgs a scoped deployment is meant to hide.
+ */
+export type ServerScope =
+  | { status: "loading" }
+  | { status: "ready"; allowedOrgs: string[] }
+  | { status: "error"; message: string };
+
+/**
+ * Resolve `/api/config`'s response into a scope. `httpStatus` is null when
+ * the request itself failed. Only a host without the endpoint means unscoped:
+ * a 404, or a non-JSON 2xx (a static host's SPA fallback page). Any other
+ * failure or malformed JSON body is an error.
+ */
+export function resolveServerScope(
+  httpStatus: number | null,
+  body: unknown,
+  isJson = true
+): ServerScope {
+  if (httpStatus === 404) return { status: "ready", allowedOrgs: [] };
+  if (httpStatus !== null && httpStatus >= 200 && httpStatus < 300 && !isJson) {
+    return { status: "ready", allowedOrgs: [] };
+  }
+  if (httpStatus === null) {
+    return { status: "error", message: "Could not reach /api/config" };
+  }
+  if (httpStatus < 200 || httpStatus >= 300) {
+    return {
+      status: "error",
+      message: `/api/config returned HTTP ${httpStatus}`,
+    };
+  }
+  const orgs =
+    body && typeof body === "object"
+      ? (body as { allowedOrgs?: unknown }).allowedOrgs
+      : undefined;
+  if (!Array.isArray(orgs)) {
+    return { status: "error", message: "/api/config returned invalid data" };
+  }
+  return {
+    status: "ready",
+    allowedOrgs: orgs.filter(
+      (o): o is string => typeof o === "string" && o.length > 0
+    ),
+  };
+}

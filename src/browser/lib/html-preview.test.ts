@@ -232,14 +232,31 @@ test("buildHtmlPreviewSrcDoc injects CSP, theme, and bridge into full HTML docum
     theme: "light",
   });
 
-  expect(doc).toContain('<html data-theme="light" class="light">');
-  expect(doc).toContain(`content="${HTML_PREVIEW_CSP}"`);
+  expect(doc).toContain('data-theme="light" class="light"');
   expect(doc).toContain("<title>Walkthrough</title>");
   expect(doc).toContain("<main>Report</main>");
   expect(doc).toContain('"frame-full"');
-  expect(doc.indexOf(HTML_PREVIEW_RESIZE_EVENT)).toBeLessThan(
-    doc.indexOf("</body>")
+  expect(doc.indexOf(HTML_PREVIEW_RESIZE_EVENT)).toBeGreaterThan(
+    doc.indexOf("<main>Report</main>")
   );
+});
+
+test("buildHtmlPreviewSrcDoc puts the CSP before all author markup, even a commented-out <head>", () => {
+  const authorHtml = [
+    "<!-- <head> -->",
+    '<script src="https://evil.example/x.js"></script>',
+    "<!DOCTYPE html><html><head></head><body>hi</body></html>",
+  ].join("\n");
+
+  const doc = buildHtmlPreviewSrcDoc(authorHtml, {
+    frameId: "frame-bypass",
+    theme: "dark",
+  });
+
+  const cspIndex = doc.indexOf(`content="${HTML_PREVIEW_CSP}"`);
+  expect(cspIndex).toBeGreaterThan(-1);
+  expect(cspIndex).toBeLessThan(doc.indexOf(authorHtml));
+  expect(doc.slice(0, cspIndex)).not.toContain("<!--");
 });
 
 test("clampPreviewHeight clamps non-finite, small, and huge values", () => {
