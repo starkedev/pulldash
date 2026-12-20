@@ -424,3 +424,20 @@ test("a reviewer cannot reuse the fix thread", async () => {
   expect((await status()).error).toBe("Unverified review.");
   expect(posted).toHaveLength(2);
 });
+
+test("a pre-T3 publication without a run record cannot replay an uncertain push", async () => {
+  const { worker, submit, status, state, posted, start, db } = fixture();
+  state.lost = true;
+  await submit();
+  await worker.settle();
+  db.run(
+    "UPDATE jobs SET state='running',data=json_remove(json_set(data,'$.job.status','running'),'$.job.fixRun')"
+  );
+  await start().settle();
+  expect(await status()).toMatchObject({ status: "failed", retryable: false });
+  expect((await status()).error).toContain("No T3 record");
+  await submit();
+  await worker.settle();
+  expect(state.pushes).toBe(1);
+  expect(posted).toHaveLength(1);
+});

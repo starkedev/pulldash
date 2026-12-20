@@ -213,6 +213,17 @@ function history(db: Database, repo: string) {
   db.run(`CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, repo TEXT, pr INTEGER, state TEXT, data TEXT);
  CREATE UNIQUE INDEX IF NOT EXISTS active ON jobs(repo,pr) WHERE state='running';
  CREATE TABLE IF NOT EXISTS claims(repo TEXT,reply INTEGER,job TEXT,PRIMARY KEY(repo,reply));`);
+  // A pre-T3 push may already be on GitHub. Never repeat it or invent a run ID.
+  db.run(
+    `UPDATE jobs SET state='failed',
+       data=json_set(data, '$.job.status', 'failed', '$.job.retryable', json('false'),
+                     '$.job.error', 'No T3 record for this earlier fix. Check the branch and replies before starting a new group.')
+     WHERE repo=? AND state IN ('running','failed')
+       AND json_extract(data,'$.job.tip') IS NOT NULL
+       AND json_extract(data,'$.job.fixRun') IS NULL
+       AND (state='running' OR json_extract(data,'$.job.retryable')=1)`,
+    [repo]
+  );
   function records(sql: string, ...args: (string | number)[]) {
     return db
       .query<{ data: string }, (string | number)[]>(
