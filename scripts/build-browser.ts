@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import tailwind from "bun-plugin-tailwind";
 import { watch } from "fs";
 import { cp } from "fs/promises";
@@ -9,6 +10,7 @@ async function build() {
   // Build main app
   const mainResult = await Bun.build({
     entrypoints: ["./src/browser/index.html"],
+    loader: { ".webmanifest": "file" },
     outdir: "./dist/browser",
     plugins: [tailwind],
     target: "browser",
@@ -32,6 +34,25 @@ async function build() {
     resolve(process.cwd(), "src", "browser", "logo.svg"),
     resolve(process.cwd(), "dist", "browser", "logo.svg")
   );
+
+  const logo = sharp("src/browser/logo.svg");
+  await Promise.all([
+    logo.clone().resize(192, 192).png().toFile("dist/browser/icon-192.png"),
+    logo.clone().resize(512, 512).png().toFile("dist/browser/icon-512.png"),
+    // Keep the mark inside the safe area for round Android launchers.
+    logo
+      .resize(416, 416)
+      .flatten({ background: "#408AC3" })
+      .extend({
+        top: 48,
+        bottom: 48,
+        left: 48,
+        right: 48,
+        background: "#408AC3",
+      })
+      .png()
+      .toFile("dist/browser/maskable.png"),
+  ]);
 
   // Build worker separately with document shim for Prism/refractor
   const workerResult = await Bun.build({
