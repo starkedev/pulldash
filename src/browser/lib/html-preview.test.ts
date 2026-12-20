@@ -2,6 +2,8 @@ import { test, expect } from "bun:test";
 import {
   extractHtmlPreviewSegments,
   extractHtmlPreviewBlocks,
+  extractMediaRefs,
+  rewriteMediaRefs,
   parsePreviewTitleFromMeta,
   buildHtmlPreviewSrcDoc,
   clampPreviewHeight,
@@ -368,4 +370,53 @@ test("shared reference definitions skip footnotes and never land inside an unclo
   expect(last.type === "markdown" && last.content).toBe(
     "\n````ts\nconst x = 1;\n````\n\n[a]: https://a.example"
   );
+});
+
+test("HTML_PREVIEW_CSP allows blob: for both images and media while keeping default-src 'none'", () => {
+  expect(HTML_PREVIEW_CSP).toContain("default-src 'none'");
+  expect(HTML_PREVIEW_CSP).toContain("img-src data: https: blob:");
+  expect(HTML_PREVIEW_CSP).toContain("media-src data: https: blob:");
+});
+
+test("extractMediaRefs returns unique validated IDs and ignores traversal or disallowed extensions", () => {
+  const imgId = `${"a".repeat(64)}.webp`;
+  const vidId = `${"b".repeat(64)}.webm`;
+  const html = [
+    `<img src="pulldash-media://${imgId}">`,
+    `<img src="pulldash-media://${imgId}">`,
+    `<video src="pulldash-media://${vidId}"></video>`,
+    `<img src="pulldash-media://../etc/passwd">`,
+    `<img src="pulldash-media://${"c".repeat(64)}.svg">`,
+    `<img src="pulldash-media://${"d".repeat(64)}.png.extra">`,
+  ].join("\n");
+
+  expect(extractMediaRefs(html)).toEqual([imgId, vidId]);
+});
+
+test("rewriteMediaRefs substitutes resolved blob URLs and renders placeholders for cleaned-up media", () => {
+  const imgId = `${"1".repeat(64)}.png`;
+  const missingImgId = `${"2".repeat(64)}.webp`;
+  const missingVidId = `${"3".repeat(64)}.mp4`;
+  const html = [
+    `<img src="pulldash-media://${imgId}" />`,
+    `<img src="pulldash-media://${missingImgId}" />`,
+    `<video src="pulldash-media://${missingVidId}"></video>`,
+  ].join("\n");
+
+  const rewritten = rewriteMediaRefs(
+    html,
+    new Map([[imgId, "blob:https://pulldash.example/resolved-1"]]),
+    {
+      failed: new Set([missingImgId, missingVidId]),
+      unavailableLabel: "Media cleaned up after merge",
+    }
+  );
+
+  expect(rewritten).toContain(
+    '<img src="blob:https://pulldash.example/resolved-1" />'
+  );
+  expect(rewritten).toContain("data:image/svg+xml;charset=utf-8,");
+  expect(rewritten).toContain("Media%20cleaned%20up%20after%20merge");
+  expect(rewritten).toContain('<video src=""></video>');
+  expect(rewritten).not.toContain("pulldash-media://");
 });

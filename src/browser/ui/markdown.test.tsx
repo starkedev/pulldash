@@ -310,3 +310,20 @@ test("parseHtmlToNodes keeps <details> wrapper when extra prose accompanies an h
     )
   ).toBe(true);
 });
+
+test("HtmlPreviewFrame with pulldash-media refs stays strictly sandboxed and enables blob media-src", () => {
+  const vidId = `${"f".repeat(64)}.webm`;
+  const markup = renderToStaticMarkup(
+    <HtmlPreviewFrame
+      title="UI Walkthrough"
+      prMerged
+      html={`<video controls src="pulldash-media://${vidId}"></video>`}
+    />
+  );
+
+  expect(markup).toContain("UI Walkthrough");
+  expect(markup).toContain(`sandbox="${HTML_PREVIEW_SANDBOX}"`);
+  expect(markup).not.toContain("allow-same-origin");
+  expect(markup).toContain("media-src data: https: blob:");
+  expect(markup).not.toContain(`pulldash-media://${vidId}`);
+});

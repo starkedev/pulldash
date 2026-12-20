@@ -74,3 +74,41 @@ To keep `github.com` tidy, wrap the fenced block in `<details>`:
 ````
 
 Theme CSS variables available inside preview blocks: `--pd-bg`, `--pd-surface`, `--pd-fg`, `--pd-muted`, `--pd-border`, `--pd-accent` (also aliased as `--bg`, `--surface`, `--fg`, `--muted`, `--border`, `--accent`), plus `html[data-theme="dark"|"light"]`.
+
+## 5. Self-Hosted Screenshots & Videos for PR HTML Previews
+
+Instead of base64-inlining large screenshots or videos into GitHub PR bodies, self-hosted instances can enable Pulldash's local media store (`PULLDASH_MEDIA_DIR` + `PULLDASH_MEDIA_TOKEN` in `~/.config/pulldash/env`):
+
+- **Allowed formats (verified by magic bytes):** PNG, JPEG, WebP, GIF, MP4, WebM (default max 25 MiB per asset via `PULLDASH_MEDIA_MAX_BYTES`).
+- **Private by default:** The browser fetches `/api/media/<id>` from the parent Pulldash origin (carrying your Cloudflare Access or reverse-proxy session) and injects ephemeral `blob:` URLs into the strictly sandboxed preview iframe (`sandbox="allow-scripts"`, no `allow-same-origin`).
+- **Automatic cleanup on PR merge:**
+  - Merging a PR in Pulldash immediately triggers `DELETE /api/media/pr/<owner>/<repo>/<number>`.
+  - Opening an already-merged PR in Pulldash also cleans up any remaining media for that PR.
+  - Optionally configure `PULLDASH_WEBHOOK_SECRET` and point a GitHub `pull_request` webhook at `POST /api/media/webhook` to clean up immediately even for PRs merged on GitHub or via CLI.
+  - A lazy TTL fallback (`PULLDASH_MEDIA_TTL_DAYS`, default `30`) sweeps unmerged/abandoned PR media automatically.
+
+### Uploading and embedding media
+
+```sh
+curl -fsS -X POST http://127.0.0.1:3002/api/media \
+  -H "Authorization: Bearer $PULLDASH_MEDIA_TOKEN" \
+  -F "repo=your-org/your-repo" \
+  -F "pr=123" \
+  -F "file=@walkthrough.webm"
+```
+
+The response returns a content-addressed `ref` (`pulldash-media://<sha256>.<ext>`) to embed inside an `html-preview` block:
+
+````markdown
+```html-preview title="UI Walkthrough"
+<img src="pulldash-media://<sha256>.webp" alt="Before and after" />
+<video controls muted playsinline src="pulldash-media://<sha256>.webm"></video>
+```
+````
+
+To manually delete a PR's media from CI or scripts:
+
+```sh
+curl -fsS -X DELETE http://127.0.0.1:3002/api/media/pr/your-org/your-repo/123 \
+  -H "Authorization: Bearer $PULLDASH_MEDIA_TOKEN"
+```

@@ -50,11 +50,13 @@ import {
   clampPreviewHeight,
   extractHtmlPreviewBlocks,
   extractHtmlPreviewSegments,
+  extractMediaRefs,
   HTML_PREVIEW_RESIZE_EVENT,
   HTML_PREVIEW_SANDBOX,
   HTML_PREVIEW_THEME_EVENT,
   isHtmlPreviewLang,
   parsePreviewTitleFromMeta,
+  rewriteMediaRefs,
   type ExtractedHtmlPreviewBlock,
   type PreviewTheme,
 } from "../lib/html-preview";
@@ -74,6 +76,11 @@ interface MarkdownProps {
    * inside a strictly sandboxed iframe (used for PR descriptions).
    */
   allowHtmlPreview?: boolean;
+  /**
+   * Whether the parent PR has already been merged (used to tailor placeholder
+   * copy when self-hosted `pulldash-media://` assets have been cleaned up).
+   */
+  prMerged?: boolean;
 }
 
 // Pattern to match @mentions (GitHub-style: @username)
@@ -328,12 +335,20 @@ function useResolvedTheme(): PreviewTheme {
   return theme;
 }
 
+interface ResolvedMediaState {
+  key: string;
+  resolved: Map<string, string>;
+  failed: Set<string>;
+}
+
 export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
   html,
   title,
+  prMerged = false,
 }: {
   html: string;
   title?: string;
+  prMerged?: boolean;
 }) {
   const reactId = useId();
   const frameId = `pd-html-preview-${reactId}`;
@@ -347,13 +362,102 @@ export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
   const [collapsed, setCollapsed] = useState(false);
   const [showSource, setShowSource] = useState(false);
 
+  const mediaIds = useMemo(() => extractMediaRefs(html), [html]);
+  const mediaKey = useMemo(() => mediaIds.join(","), [mediaIds]);
+  const [mediaState, setMediaState] = useState<ResolvedMediaState | null>(null);
+
+  // Fetch self-hosted `pulldash-media://` assets from the parent window (which
+  // carries same-origin auth cookies) and inject ephemeral `blob:` URLs into the
+  // strictly sandboxed iframe without adding `allow-same-origin`.
+  useEffect(() => {
+    if (mediaIds.length === 0) {
+      setMediaState(null);
+      return;
+    }
+    if (
+      typeof fetch !== "function" ||
+      typeof URL?.createObjectURL !== "function"
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    const createdUrls: string[] = [];
+
+    (async () => {
+      const resolved = new Map<string, string>();
+      const failed = new Set<string>();
+
+      await Promise.allSettled(
+        mediaIds.map(async (id) => {
+          try {
+            const res = await fetch(`/api/media/${id}`, {
+              signal: controller.signal,
+            });
+            if (!res.ok) {
+              failed.add(id);
+              return;
+            }
+            const blob = await res.blob();
+            if (cancelled) return;
+            const blobUrl = URL.createObjectURL(blob);
+            createdUrls.push(blobUrl);
+            resolved.set(id, blobUrl);
+          } catch {
+            if (!cancelled) {
+              failed.add(id);
+            }
+          }
+        })
+      );
+
+      if (cancelled) {
+        for (const url of createdUrls) {
+          URL.revokeObjectURL(url);
+        }
+        return;
+      }
+
+      setMediaState({ key: mediaKey, resolved, failed });
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      for (const url of createdUrls) {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, [mediaKey, mediaIds]);
+
+  const mediaReady = mediaIds.length === 0 || mediaState?.key === mediaKey;
+  const mediaLoading = mediaIds.length > 0 && !mediaReady;
+  const failedCount = mediaReady ? (mediaState?.failed.size ?? 0) : 0;
+
+  const resolvedHtml = useMemo(() => {
+    if (mediaIds.length === 0) return html;
+    const resolved =
+      mediaState?.key === mediaKey
+        ? mediaState.resolved
+        : new Map<string, string>();
+    const failed = mediaState?.key === mediaKey ? mediaState.failed : undefined;
+    return rewriteMediaRefs(html, resolved, {
+      failed,
+      loading: mediaLoading,
+      unavailableLabel: prMerged
+        ? "Media cleaned up after merge"
+        : "Media unavailable",
+    });
+  }, [html, mediaIds.length, mediaKey, mediaLoading, mediaState, prMerged]);
+
   const srcDoc = useMemo(
     () =>
-      buildHtmlPreviewSrcDoc(html, {
+      buildHtmlPreviewSrcDoc(resolvedHtml, {
         frameId,
         theme: initialThemeRef.current,
       }),
-    [html, frameId]
+    [resolvedHtml, frameId]
   );
 
   // Listen for height resize messages strictly from this iframe instance
@@ -425,6 +529,16 @@ export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
           <span className="px-1.5 py-0.5 text-[10px] font-normal rounded border border-border text-muted-foreground shrink-0">
             sandboxed
           </span>
+          {mediaLoading && (
+            <span className="px-1.5 py-0.5 text-[10px] font-normal rounded border border-border text-muted-foreground shrink-0">
+              loading media…
+            </span>
+          )}
+          {failedCount > 0 && (
+            <span className="px-1.5 py-0.5 text-[10px] font-normal rounded border border-border text-muted-foreground shrink-0">
+              {prMerged ? "media cleaned up" : "media unavailable"}
+            </span>
+          )}
         </button>
 
         <div className="flex items-center gap-1 shrink-0">
@@ -736,10 +850,12 @@ function HtmlWithMentions({
   html,
   rawMarkdown,
   allowHtmlPreview = false,
+  prMerged = false,
 }: {
   html: string;
   rawMarkdown?: string;
   allowHtmlPreview?: boolean;
+  prMerged?: boolean;
 }) {
   const rawBlocks = useMemo(
     () =>
@@ -756,8 +872,8 @@ function HtmlWithMentions({
   const imagePreview = useImagePreview();
 
   const rendered = useMemo(
-    () => renderNodes(nodes, imagePreview?.openPreview),
-    [nodes, imagePreview]
+    () => renderNodes(nodes, imagePreview?.openPreview, prMerged),
+    [nodes, imagePreview, prMerged]
   );
 
   return <>{rendered}</>;
@@ -765,15 +881,19 @@ function HtmlWithMentions({
 
 function renderNodes(
   nodes: HtmlNode[],
-  openPreview?: (src: string, alt?: string) => void
+  openPreview?: (src: string, alt?: string) => void,
+  prMerged = false
 ): React.ReactNode {
-  return nodes.map((node, index) => renderNode(node, index, openPreview));
+  return nodes.map((node, index) =>
+    renderNode(node, index, openPreview, prMerged)
+  );
 }
 
 function renderNode(
   node: HtmlNode,
   key: number,
-  openPreview?: (src: string, alt?: string) => void
+  openPreview?: (src: string, alt?: string) => void,
+  prMerged = false
 ): React.ReactNode {
   if (node.type === "text") {
     return node.content;
@@ -785,6 +905,7 @@ function renderNode(
         key={key}
         html={node.content ?? ""}
         title={node.title}
+        prMerged={prMerged}
       />
     );
   }
@@ -877,7 +998,7 @@ function renderNode(
     }
 
     const children = node.children
-      ? renderNodes(node.children, openPreview)
+      ? renderNodes(node.children, openPreview, prMerged)
       : null;
     return createElement(node.tag, { key, ...safeAttributes }, children);
   }
@@ -973,6 +1094,7 @@ export const Markdown = memo(function Markdown({
   emptyState,
   html,
   allowHtmlPreview = false,
+  prMerged = false,
 }: MarkdownProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [isEmpty, setIsEmpty] = useState(false);
@@ -1010,6 +1132,7 @@ export const Markdown = memo(function Markdown({
             html={html}
             rawMarkdown={children}
             allowHtmlPreview={allowHtmlPreview}
+            prMerged={prMerged}
           />
         </div>
       </ImagePreviewProvider>
@@ -1029,6 +1152,7 @@ export const Markdown = memo(function Markdown({
               key={`preview-${index}`}
               html={segment.html}
               title={segment.title}
+              prMerged={prMerged}
             />
           ) : (
             <MarkdownChunk key={`md-${index}`} content={segment.content} />

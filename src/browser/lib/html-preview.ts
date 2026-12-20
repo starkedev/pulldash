@@ -5,6 +5,12 @@
 // (including when wrapped inside <details><summary>...</summary>...</details>
 // so github.com stays tidy), rendered inside a strictly sandboxed iframe.
 
+import {
+  isMediaId,
+  isVideoMediaId,
+  PULLDASH_MEDIA_SCHEME,
+} from "../../api/media-id";
+
 export type HtmlPreviewLang = "html-preview" | "pr-html";
 export type PreviewTheme = "dark" | "light";
 
@@ -411,8 +417,9 @@ export function clampPreviewHeight(height: number): number {
 /**
  * Defensive CSP for sandboxed PR HTML previews.
  * Allows self-contained inline styles, inline scripts, inline SVG, canvas,
- * and data:/https: images/fonts while blocking network exfiltration (fetch,
- * XHR, WebSockets, form submission, external scripts).
+ * and data:/https:/blob: images/media (with parent-injected blob: URLs for
+ * Pulldash-hosted PR media) while blocking network exfiltration (fetch, XHR,
+ * WebSockets, form submission, external scripts).
  */
 export const HTML_PREVIEW_CSP = [
   "default-src 'none'",
@@ -420,8 +427,98 @@ export const HTML_PREVIEW_CSP = [
   "script-src 'unsafe-inline'",
   "img-src data: https: blob:",
   "font-src data: https:",
-  "media-src data: https:",
+  "media-src data: https: blob:",
 ].join("; ");
+
+const MEDIA_REF_PATTERN = new RegExp(
+  `${PULLDASH_MEDIA_SCHEME.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([0-9a-f]{64}\\.(?:png|jpg|webp|gif|mp4|webm))(?![a-zA-Z0-9._-])`,
+  "g"
+);
+
+const TRANSPARENT_PIXEL_DATA_URI =
+  "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+function escapeSvgText(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/**
+ * Self-contained SVG data URI shown for unavailable or post-merge cleaned-up
+ * image refs inside sandboxed previews.
+ */
+export function buildUnavailableMediaDataUri(
+  label = "Media unavailable"
+): string {
+  const safeLabel = escapeSvgText(label);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="120" viewBox="0 0 480 120"><rect width="480" height="120" rx="8" fill="#1f242c" stroke="#30363d"/><text x="240" y="65" fill="#8b949e" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="14" text-anchor="middle">${safeLabel}</text></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+/**
+ * Extract unique, strictly validated media IDs referenced via
+ * `pulldash-media://<64-hex>.<ext>` in an HTML preview block.
+ */
+export function extractMediaRefs(html: string): string[] {
+  if (!html || !html.includes(PULLDASH_MEDIA_SCHEME)) return [];
+  const seen = new Set<string>();
+  const ids: string[] = [];
+
+  for (const match of html.matchAll(MEDIA_REF_PATTERN)) {
+    const id = match[1];
+    if (!isMediaId(id) || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+
+  return ids;
+}
+
+/**
+ * Rewrite validated `pulldash-media://<id>` references inside raw preview HTML:
+ * - resolved IDs become their parent-fetched `blob:` URLs
+ * - failed/cleaned-up image IDs become a clean inline SVG placeholder
+ * - pending image IDs become a transparent 1x1 pixel to avoid unknown-scheme errors
+ * - failed/pending video IDs become empty strings (header badge conveys status)
+ */
+export function rewriteMediaRefs(
+  html: string,
+  resolved: ReadonlyMap<string, string>,
+  options?: {
+    failed?: ReadonlySet<string>;
+    loading?: boolean;
+    unavailableLabel?: string;
+  }
+): string {
+  if (!html || !html.includes(PULLDASH_MEDIA_SCHEME)) return html;
+
+  let unavailableUri: string | null = null;
+  const getUnavailableUri = () => {
+    if (!unavailableUri) {
+      unavailableUri = buildUnavailableMediaDataUri(options?.unavailableLabel);
+    }
+    return unavailableUri;
+  };
+
+  return html.replace(MEDIA_REF_PATTERN, (fullMatch, id: string) => {
+    if (!isMediaId(id)) return fullMatch;
+    const blobUrl = resolved.get(id);
+    if (blobUrl) return blobUrl;
+
+    if (options?.failed?.has(id)) {
+      return isVideoMediaId(id) ? "" : getUnavailableUri();
+    }
+
+    if (options?.loading) {
+      return isVideoMediaId(id) ? "" : TRANSPARENT_PIXEL_DATA_URI;
+    }
+
+    return fullMatch;
+  });
+}
 
 function buildBaseThemeStyles(): string {
   return `<style data-pulldash-base>

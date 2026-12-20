@@ -1077,6 +1077,7 @@ export const PROverview = memo(function PROverview() {
                   body={pr.body}
                   bodyHtml={pr.body_html}
                   allowHtmlPreview
+                  prMerged={Boolean(pr.merged || pr.merged_at)}
                   isAuthor
                   reactions={reactions.issue}
                   onAddReaction={canWrite ? handleAddPRReaction : undefined}
@@ -2264,6 +2265,7 @@ function CommentBox({
   body,
   bodyHtml,
   allowHtmlPreview,
+  prMerged,
   isAuthor,
   reactions,
   onAddReaction,
@@ -2281,6 +2283,8 @@ function CommentBox({
   bodyHtml?: string;
   /** Allow opt-in sandboxed ```html-preview / ```pr-html blocks */
   allowHtmlPreview?: boolean;
+  /** Whether the parent PR is already merged */
+  prMerged?: boolean;
   isAuthor?: boolean;
   reactions?: Reaction[];
   onAddReaction?: (content: ReactionContent) => void;
@@ -2348,6 +2352,7 @@ function CommentBox({
           <Markdown
             html={bodyHtml}
             allowHtmlPreview={allowHtmlPreview}
+            prMerged={prMerged}
             emptyState={
               <p className="text-sm text-muted-foreground italic">
                 No description provided.
