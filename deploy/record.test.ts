@@ -25,13 +25,17 @@ test("the recorder drives the local app and returns only finalized video bytes",
           waitFor: async opts => actions.push(["waitFor",target,opts.state]),
         }),
         waitForTimeout: async () => {},
-        video: () => ({path: async () => "capture"}),
+        screencast: {
+          start: async ({path}) => {page.path=path;actions.push(["start"])},
+          showActions: async () => {},
+          stop: async () => Bun.write(page.path, JSON.stringify(actions)),
+        },
       };
       export const chromium = {launch: async () => ({
         newContext: async () => ({
           setDefaultTimeout(){},
           newPage: async () => page,
-          close: async () => Bun.write("capture", JSON.stringify(actions)),
+          close: async () => {},
         }),
         close: async () => {},
       })};
@@ -40,9 +44,15 @@ test("the recorder drives the local app and returns only finalized video bytes",
     const run = (path: string) =>
       Bun.spawnSync([process.execPath, "record.mjs"], {
         cwd,
+        env: {
+          ...process.env,
+          TMPDIR: cwd,
+          RECORD_ORIGIN: "http://127.0.0.1:4173",
+        },
         stdin: Buffer.from(
           JSON.stringify([
             ["open", path],
+            ["waitFor", "#ready"],
             ["fill", "input", "Demo"],
             ["click", "button"],
             ["waitFor", "#result"],
@@ -57,6 +67,8 @@ test("the recorder drives the local app and returns only finalized video bytes",
       JSON.parse(Buffer.from(result.stdout.toString(), "base64").toString())
     ).toEqual([
       ["open", "http://127.0.0.1:4173/settings"],
+      ["waitFor", "#ready", "visible"],
+      ["start"],
       ["fill", "input", "Demo"],
       ["click", "button"],
       ["waitFor", "#result", "visible"],

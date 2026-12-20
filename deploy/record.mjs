@@ -1,8 +1,8 @@
 // Install alongside Playwright in the pinned image, outside the checkout.
-import { readFile, stat } from "node:fs/promises";
+import { readFile, stat, mkdtemp } from "node:fs/promises";
 import { chromium } from "playwright";
 
-const origin = "http://127.0.0.1:4173";
+const origin = process.env.RECORD_ORIGIN ?? "http://127.0.0.1:4173";
 let input = "";
 for await (const chunk of process.stdin.setEncoding("utf8")) input += chunk;
 const steps = JSON.parse(input);
@@ -11,13 +11,14 @@ if (steps[0]?.[0] !== "open") throw Error("Expected an initial app route");
 const browser = await chromium.launch({ slowMo: 300 });
 try {
   const viewport = { width: 1280, height: 720 };
-  const context = await browser.newContext({
-    viewport,
-    recordVideo: { dir: "/tmp/video", size: viewport },
-  });
-  context.setDefaultTimeout(10000);
+  const context = await browser.newContext({ viewport });
+  context.setDefaultTimeout(30000);
   const page = await context.newPage();
-  for (const [action, target, value] of steps) {
+  const path =
+    (await mkdtemp((process.env.TMPDIR || "/tmp") + "/record-")) + "/app.webm";
+  // Exclude startup and the optional initial readiness check.
+  const ready = steps[1]?.[0] === "waitFor" ? 1 : 0;
+  for (const [index, [action, target, value]] of steps.entries()) {
     if (typeof target !== "string") throw Error("Missing target");
     switch (action) {
       case "open": {
@@ -39,12 +40,16 @@ try {
       default:
         throw Error("Unsupported interaction");
     }
+    if (index === ready) {
+      await page.screencast.start({ path, size: viewport });
+      await page.screencast.showActions({ style: { title: "display:none" } });
+      await page.waitForTimeout(750);
+    }
   }
   // Keep the final state visible during playback.
   await page.waitForTimeout(1200);
-  const video = page.video();
+  await page.screencast.stop();
   await context.close();
-  const path = await video.path();
   if ((await stat(path)).size > 8 * 1024 * 1024) throw Error("Video too large");
   process.stdout.write(await readFile(path, "base64"));
 } finally {

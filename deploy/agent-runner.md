@@ -48,3 +48,13 @@ For example, with an image-provided launcher that starts the app and returns onc
 The command receives up to 40 steps as JSON on stdin, starting with `["open","/path"]`. Subsequent steps may open another path, click a CSS selector, fill a selector with text, or wait for a selector to become visible. Keep logs on stderr. Only base64 WebM goes to stdout, limited to 8 MiB decoded. A custom recorder can implement the same contract. Never evaluate steps as shell commands.
 
 The footer loads the video on demand through the authenticated agent route. SQLite retains the latest successful recording per PR, outside polling responses and GitHub replies. A new successful recording replaces the previous one.
+
+### Stayble sign-in sample
+
+Run `sh deploy/build-stayble-recorder.sh <checkout> <image-id>` on the worker host with a trusted, clean Stayble checkout prepared by its worktree setup and the ID of its existing Ubuntu test image. The build uses the local Node executable, Bun dependencies, generated API client and debug server. Install the matching Playwright Chromium headless shell and FFmpeg in the host Playwright cache first. The build downloads system libraries. Recording itself runs offline.
+
+Use the resulting full image ID for Stayble in the private repository map. Leave the check command unchanged and set `record` to `sh /opt/recorder/stayble-record.sh`. The launcher serves the proposed web source at the login origin with an empty temporary database. The server and generated client come from the image. Rebuild it for API, backend or dependency changes. This sample covers the public login site. It has no seeded business, user session or production data.
+
+Ask Send to T3 to open `/`, wait for `#email`, fill it with `invalid`, click `button[type=submit]` and wait for `#email-error`. The initial wait keeps startup out of the clip. The checked-in recorder uses the Playwright screencast API tested with Stayble’s Playwright 1.64.1.
+
+For a local check, set `PULLDASH_STAYBLE_CHECKOUT` to the prepared checkout and `PULLDASH_STAYBLE_IMAGE` to the resulting image ID. Run `bun test src/node/agent/runner.test.ts`. The test exports the Git index to a temporary directory, so local databases and credentials stay outside the container.

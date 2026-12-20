@@ -161,3 +161,40 @@ test("isolated git fixture proves incremental ranges, rejected stale pushes, no-
     await rm(dir, { recursive: true, force: true });
   }
 }, 30000);
+
+test.if(!!process.env.PULLDASH_STAYBLE_IMAGE)(
+  "the offline Stayble image records sign-in validation from tracked source",
+  async () => {
+    const checkout = process.env.PULLDASH_STAYBLE_CHECKOUT;
+    if (!checkout)
+      throw Error("Set PULLDASH_STAYBLE_CHECKOUT to a prepared checkout");
+    const source = await mkdtemp(join(tmpdir(), "stayble-record-"));
+    try {
+      execFileSync(
+        "git",
+        ["checkout-index", "--all", "--prefix=" + source + "/"],
+        { cwd: checkout }
+      );
+      const result = await recordApp(
+        source,
+        {
+          image: process.env.PULLDASH_STAYBLE_IMAGE!,
+          command: "true",
+          record: "sh /opt/recorder/stayble-record.sh",
+        },
+        JSON.stringify([
+          ["open", "/"],
+          ["waitFor", "#email"],
+          ["fill", "#email", "invalid"],
+          ["click", "button[type=submit]"],
+          ["waitFor", "#email-error"],
+        ])
+      );
+      if ("error" in result) throw Error(result.error);
+      expect(result.video.byteLength).toBeGreaterThan(1024);
+    } finally {
+      await rm(source, { recursive: true, force: true });
+    }
+  },
+  120000
+);
