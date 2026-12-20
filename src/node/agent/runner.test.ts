@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { prepareChange, replaceOnce, runTests } from "./runner";
+import { recordApp, prepareChange, replaceOnce, runTests } from "./runner";
 
 test("exact source edits reject ambiguous or stale text", () => {
   expect(replaceOnce("a$b", "$", "$&")).toBe("a$&b");
@@ -96,9 +96,16 @@ test("isolated git fixture proves incremental ranges, rejected stale pushes, no-
             return {
               read: read ? [] : ["file.txt"],
               summary: "review fix",
+              recording: after ? "" : '[["open","/"]]',
               run: { threadId: "fixture", runId: "turn", provider: "Codex" },
               edits: read && after ? [{ path: "file.txt", before, after }] : [],
             };
+          },
+          record: async (source, steps) => {
+            expect(await readFile(join(source, "file.txt"), "utf8")).toBe(
+              "two\n"
+            );
+            return recordApp(source, undefined, steps);
           },
           test: async (source) => {
             expect(await readFile(join(source, "file.txt"), "utf8")).toBe(
@@ -124,6 +131,10 @@ test("isolated git fixture proves incremental ranges, rejected stale pushes, no-
     );
     const noop = await run(a.tip, "", "");
     expect(noop.patch).toBe("");
+    expect(noop.recording).toEqual({
+      error:
+        "Recording unavailable. No app recorder is configured for this repository.",
+    });
     const b = await run(a.tip, "two", "three");
     const stale = await run(a.tip, "two", "four");
     await b.push();

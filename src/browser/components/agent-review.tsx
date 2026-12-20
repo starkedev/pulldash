@@ -21,6 +21,8 @@ type Job = Group & {
   pauseId?: string;
   stage: string;
   result?: string;
+  recorded?: boolean;
+  recordingError?: string;
   error?: string;
   retryable?: boolean;
   tip?: string;
@@ -302,6 +304,7 @@ export function AgentSession({
                 <p className="whitespace-pre-wrap">{latest.result}</p>
               </details>
             )}
+            <AgentRecording job={latest} query={query} />
             {latest.patch && <AgentPatch job={latest} />}
           </>
         )}
@@ -404,6 +407,30 @@ export function AgentPatch({
       {expanded && (
         <pre className="overflow-auto bg-muted p-2">{job.patch}</pre>
       )}
+    </details>
+  );
+}
+
+export function AgentRecording({
+  job,
+  query,
+}: {
+  job: Pick<Job, "recordingError" | "recorded" | "tip" | "id">;
+  query: string;
+}) {
+  if (job.recordingError) return <span>{job.recordingError}</span>;
+  if (!job.recorded) return null;
+  return (
+    <details>
+      <summary>App recording · {job.tip?.slice(0, 8)}</summary>
+      <video
+        controls
+        preload="none"
+        className="max-h-[24vh] max-w-full"
+        src={
+          "/api/agent/recording?" + query + "&id=" + encodeURIComponent(job.id)
+        }
+      />
     </details>
   );
 }

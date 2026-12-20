@@ -4,6 +4,7 @@ import {
   agentLabel,
   SendForm,
   AgentPatch,
+  AgentRecording,
   ResumeGroup,
   withCachedPatches,
 } from "./agent-review";
@@ -105,17 +106,27 @@ test("one send control accepts comments, instructions or both", () => {
   }
 });
 
+import { act } from "react";
 import { Window } from "happy-dom";
 import { createRoot } from "react-dom/client";
 import { AgentSession, AgentBar } from "./agent-review";
 
 test("PR footer submits one request, survives refresh and restores a failed draft", async () => {
   const browser = new Window({ url: "https://pull.example.org/project/1" });
+  // Drive the initial inbox refresh explicitly, before unmounting React.
+  let refresh: () => void;
+  Object.assign(browser, {
+    setTimeout(fn: () => void) {
+      refresh = fn;
+      return 1;
+    },
+  });
   const previous = Object.getOwnPropertyDescriptors(globalThis);
   const calls: unknown[] = [];
   let ids: number[] = [];
   let jobs: unknown[] = [];
   const globals = {
+    IS_REACT_ACT_ENVIRONMENT: true,
     window: browser,
     document: browser.document,
     sessionStorage: browser.sessionStorage,
@@ -139,22 +150,6 @@ test("PR footer submits one request, survives refresh and restores a failed draf
   };
   const container = browser.document.createElement("div");
   browser.document.body.appendChild(container);
-  function waitForText(text: string) {
-    return new Promise<void>((resolve) => {
-      if (container.textContent.includes(text)) return resolve();
-      const observer = new browser.MutationObserver(() => {
-        if (container.textContent.includes(text)) {
-          observer.disconnect();
-          resolve();
-        }
-      });
-      observer.observe(container, {
-        subtree: true,
-        characterData: true,
-        childList: true,
-      });
-    });
-  }
   try {
     Object.assign(globalThis, globals);
     for (const [index, [count, message]] of (
@@ -166,34 +161,35 @@ test("PR footer submits one request, survives refresh and restores a failed draf
     ).entries()) {
       jobs = [];
       ids = count ? [42] : [];
-      const mount = () => {
+      const mount = async () => {
         const root = createRoot(container as unknown as HTMLElement);
-        root.render(
-          <AgentSession
-            scope={"fixture" + index}
-            repo="owner/project"
-            pr={1}
-            enabled
-            mountedHead="abc"
-          >
-            <AgentBar />
-          </AgentSession>
-        );
+        await act(async () => {
+          root.render(
+            <AgentSession
+              scope={"fixture" + index}
+              repo="owner/project"
+              pr={1}
+              enabled
+              mountedHead="abc"
+            >
+              <AgentBar />
+            </AgentSession>
+          );
+        });
+        await act(async () => refresh());
         return root;
       };
       browser.sessionStorage.setItem(
         "fixture" + index,
         JSON.stringify({ message })
       );
-      let root = mount();
-      await waitForText(count + " new comment");
+      let root = await mount();
       expect(container.querySelectorAll("button")).toHaveLength(1);
       expect(container.textContent).toContain(count + " new comment");
       expect(container.textContent).not.toContain("Unlock");
       const button = container.querySelector("button")!;
       expect(button.disabled).toBe(false);
-      button.click();
-      await waitForText("test failure");
+      await act(async () => button.click());
       expect(calls).toHaveLength(index + 1);
       expect(calls[index]).toMatchObject({
         message,
@@ -202,13 +198,12 @@ test("PR footer submits one request, survives refresh and restores a failed draf
         pr: 1,
         head: "abc",
       });
-      root.unmount();
-      root = mount();
-      await waitForText(count + " new comment");
+      await act(async () => root.unmount());
+      root = await mount();
       expect(container.querySelector("textarea")?.value).toBe(message);
       expect(container.textContent).toContain("test failure");
       expect(calls).toHaveLength(index + 1);
-      root.unmount();
+      await act(async () => root.unmount());
     }
   } finally {
     await browser.happyDOM.close();
@@ -217,4 +212,20 @@ test("PR footer submits one request, survives refresh and restores a failed draf
       else Reflect.deleteProperty(globalThis, key);
     }
   }
+});
+
+test("recordings stay unloaded until playback and explain unavailable apps", () => {
+  const render = (job: Parameters<typeof AgentRecording>[0]["job"]) =>
+    renderToStaticMarkup(
+      <AgentRecording job={job} query="repo=owner%2Fproject&pr=1" />
+    );
+  const output = render({ id: "job", recorded: true, tip: "aabbccdd123" });
+  expect(output).toContain("App recording · aabbccdd");
+  expect(output).toContain('preload="none"');
+  expect(output).toContain(
+    "/api/agent/recording?repo=owner%2Fproject&amp;pr=1&amp;id=job"
+  );
+  expect(render({ id: "job", recordingError: "No app" })).toBe(
+    "<span>No app</span>"
+  );
 });
