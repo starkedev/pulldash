@@ -4,6 +4,7 @@ import {
   agentLabel,
   remaining,
   AgentPatch,
+  ResumeGroup,
   withCachedPatches,
 } from "./agent-review";
 
@@ -66,4 +67,19 @@ test("status polling retains only patches for matching job IDs", () => {
     current,
     old,
   ]);
+});
+
+test("a stale full diff permits resuming only the saved Claude review", () => {
+  const render = (tip?: string) =>
+    renderToStaticMarkup(
+      <ResumeGroup
+        job={{ status: "paused", pauseId: "pause", tip }}
+        stale
+        busy={false}
+        onResume={() => {}}
+      />
+    );
+  expect(render()).toContain(" disabled=");
+  expect(render("pushed")).toContain("Resume Claude review");
+  expect(render("pushed")).not.toContain(" disabled=");
 });

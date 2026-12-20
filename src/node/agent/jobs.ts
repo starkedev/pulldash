@@ -1,3 +1,4 @@
+import { ProviderPaused, type Run } from "./t3";
 import { Database } from "bun:sqlite";
 import { timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
@@ -19,13 +20,17 @@ type Runner = {
     baseline: string,
     context: string
   ): Promise<{
+    run: Run<"Codex">;
     tip: string;
     summary: string;
     patch: string;
     push(): Promise<void>;
     dispose?(): Promise<void> | void;
   }>;
-  review(context: string, patch: string): Promise<string>;
+  review(
+    context: string,
+    patch: string
+  ): Promise<{ text: string; run: Run<"Claude"> }>;
 };
 type Reply = { root: number; reply: number };
 type RequestData = {
@@ -38,7 +43,10 @@ type RequestData = {
 type Provider = "Codex" | "Claude";
 type Job = RequestData & {
   id: string;
-  status: "running" | "failed" | "done";
+  status: "running" | "paused" | "failed" | "done";
+  pauseId?: string;
+  fixRun?: Run<"Codex">;
+  reviewRun?: Run<"Claude">;
   stage: string;
   error?: string;
   retryable?: boolean;
@@ -288,7 +296,8 @@ export function createWorker(
         "PR moved. Check the branch before submitting again."
       );
     }
-    async function publish(provider: Provider, text: string) {
+    async function publish(run: Run<Provider>, text: string) {
+      const { provider } = run;
       check(
         text.trim() && text.length < 60000,
         "Agent output is empty or too large."
@@ -346,6 +355,7 @@ export function createWorker(
     }
     try {
       if (!resuming) {
+        await verify(j.head);
         const result = await runner.prepare(
           j.repo,
           record.branch,
@@ -355,13 +365,17 @@ export function createWorker(
         );
         try {
           check(
-            sha(result.tip) &&
+            result.run.provider === "Codex" &&
+              result.run.runId &&
+              result.run.threadId &&
+              sha(result.tip) &&
               result.patch.length <= 500000 &&
               result.summary.trim() &&
               result.summary.length < 58000,
             "Invalid or oversized agent result."
           );
           await verify(j.head);
+          j.fixRun = result.run;
           j.tip = result.tip;
           j.patch = result.patch;
           record.summary = result.summary;
@@ -372,7 +386,7 @@ export function createWorker(
         }
       }
       check(
-        j.tip && record.summary,
+        j.tip && record.summary && j.fixRun,
         "Interrupted before push. Inspect and start a new group."
       );
       await verify(j.tip);
@@ -386,19 +400,35 @@ export function createWorker(
             j.tip +
             ").\n\n"
           : "";
-      await publish("Codex", link + record.summary);
+      await publish(j.fixRun, link + record.summary);
       if (j.patch) {
         if (!record.findings) {
           checkpoint("Claude reviewing changes");
-          record.findings = await runner.review(record.reviewContext, j.patch);
+          const review = await runner.review(record.reviewContext, j.patch);
+          check(
+            review.run.provider === "Claude" &&
+              review.run.runId &&
+              review.run.threadId,
+            "Unverified review."
+          );
+          j.reviewRun = review.run;
+          record.findings = review.text;
           store.save(record);
         }
         await verify(j.tip);
-        await publish("Claude", record.findings);
+        check(j.reviewRun, "Missing review attribution.");
+        await publish(j.reviewRun, record.findings);
       }
       j.status = "done";
       checkpoint("Complete");
     } catch (error) {
+      if (error instanceof ProviderPaused) {
+        j.status = "paused";
+        j.pauseId = crypto.randomUUID();
+        j.error = error.message;
+        store.save(record);
+        return;
+      }
       j.status = "failed";
       j.retryable = !!j.tip;
       j.error =
@@ -472,7 +502,9 @@ export function createWorker(
         c.req.header("Content-Type")?.split(";")[0] === "application/json",
         "Expected JSON."
       );
-      const input = await c.req.json<RequestData>().catch(() => null);
+      const input = await c.req
+        .json<RequestData & { pauseId?: string }>()
+        .catch(() => null);
       check(input, "Missing group.");
       const { pr, repo, head, baseline } = input;
       target(repo, pr);
@@ -493,19 +525,33 @@ export function createWorker(
       const data = { repo, pr, head, baseline, replies };
       const prior = store.previous(data);
       if (prior) {
-        if (prior.job.status === "failed" && prior.job.retryable) {
+        // Ordinary submission retries must never wake a paused provider.
+        const paused = prior.job.status === "paused";
+        if (input.pauseId !== undefined) {
+          check(
+            paused && input.pauseId === prior.job.pauseId,
+            "This pause has already been handled."
+          );
+        }
+        if (
+          (paused && input.pauseId) ||
+          (prior.job.status === "failed" && prior.job.retryable)
+        ) {
           check(
             store.recent(pr, true)[0]?.id === prior.job.id,
             "A newer group superseded this attempt."
           );
+          const retryCodex = paused && !prior.job.tip;
           prior.job.status = "running";
+          delete prior.job.pauseId;
           delete prior.job.retryable;
           delete prior.job.error;
           store.save(prior);
-          launch(prior, true);
+          launch(prior, !retryCodex);
         }
         return c.json(prior.job);
       }
+      check(input.pauseId === undefined, "Unknown paused group.");
       const info = await gh.inspect(pr, rootsOf(replies));
       check(
         head === info.head &&

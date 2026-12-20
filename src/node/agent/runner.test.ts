@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { codex, review, prepareChange, replaceOnce, runTests } from "./runner";
+import { prepareChange, replaceOnce, runTests } from "./runner";
 
 test("exact source edits reject ambiguous or stale text", () => {
   expect(replaceOnce("a$b", "$", "$&")).toBe("a$&b");
@@ -96,6 +96,7 @@ test("isolated git fixture proves incremental ranges, rejected stale pushes, no-
             return {
               read: read ? [] : ["file.txt"],
               summary: "review fix",
+              run: { threadId: "fixture", runId: "turn", provider: "Codex" },
               edits: read && after ? [{ path: "file.txt", before, after }] : [],
             };
           },
@@ -135,56 +136,3 @@ test("isolated git fixture proves incremental ranges, rejected stale pushes, no-
     await rm(dir, { recursive: true, force: true });
   }
 }, 30000);
-
-test("provider requests separate edit and review data and reject incomplete reviews", async () => {
-  const proposal = { read: ["a.ts"], summary: "", edits: [] };
-  const fix = await codex("queued request", {
-    model: "codex-test",
-    key: "test",
-    async send(url, init) {
-      expect(url).toBe("https://api.openai.com/v1/responses");
-      expect(init.redirect).toBe("error");
-      expect(JSON.parse(String(init.body))).toMatchObject({
-        input: "queued request",
-        model: "codex-test",
-        store: false,
-        text: { format: { type: "json_schema", strict: true } },
-      });
-      return Response.json({
-        status: "completed",
-        output: [
-          {
-            type: "message",
-            content: [{ type: "output_text", text: JSON.stringify(proposal) }],
-          },
-        ],
-      });
-    },
-  });
-  expect(fix).toEqual(proposal);
-  const response = (stop_reason: string) => ({
-    model: "claude-test",
-    key: "test",
-    async send(url: string, init: RequestInit) {
-      expect(url).toBe("https://api.anthropic.com/v1/messages");
-      const body = JSON.parse(String(init.body));
-      expect(body.tools).toBeUndefined();
-      expect(body.messages).toEqual([
-        { role: "user", content: "concern\n\nIncremental diff:\n+changed\n" },
-      ]);
-      return Response.json({
-        stop_reason,
-        content: [{ type: "text", text: "No new findings" }],
-      });
-    },
-  });
-  expect(await review("concern", "+changed\n", response("end_turn"))).toBe(
-    "No new findings"
-  );
-  await expect(
-    review("concern", "+changed\n", response("max_tokens"))
-  ).rejects.toThrow("Incomplete");
-  await expect(
-    review("a".repeat(300000), "b".repeat(300000), response("end_turn"))
-  ).rejects.toThrow("oversized");
-});

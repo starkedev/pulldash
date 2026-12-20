@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
 import { Hono } from "hono";
+import { ProviderPaused } from "./t3";
 import { Database } from "bun:sqlite";
 import { agentRoutes, createWorker } from "./jobs";
 const config = {
@@ -28,6 +29,16 @@ const group = {
     { root: 3, reply: 4 },
   ],
 };
+const fixRun = {
+  provider: "Codex" as const,
+  threadId: "builder",
+  runId: "fix",
+};
+const reviewRun = {
+  provider: "Claude" as const,
+  threadId: "reviewer",
+  runId: "check",
+};
 const query = "?repo=owner/project&pr=1";
 function fixture() {
   const db = new Database(":memory:");
@@ -38,6 +49,8 @@ function fixture() {
     lost: false,
     branch: "feature/test",
     stale: false,
+    paused: "",
+    pushes: 0,
   };
   const prepared: string[] = [];
   const reviewed: string[] = [];
@@ -56,12 +69,15 @@ function fixture() {
       context: string
     ) {
       prepared.push(context);
+      if (state.paused === "Codex") throw new ProviderPaused("Codex");
       if (state.stale) state.head = next;
       return {
+        run: fixRun,
         summary: "summary",
         tip: state.tip,
         patch: baseline === state.tip ? "" : baseline + ".." + state.tip,
         async push() {
+          state.pushes++;
           expect(state.head).toBe(head);
           state.head = state.tip;
         },
@@ -74,7 +90,8 @@ function fixture() {
         requests: ["please fix"],
       });
       reviewed.push(patch);
-      return "No findings.";
+      if (state.paused === "Claude") throw new ProviderPaused("Claude");
+      return { text: "No findings.", run: reviewRun };
     },
   };
   async function send(url: string, init: RequestInit) {
@@ -133,7 +150,7 @@ function fixture() {
   const start = () => createWorker(config, db, runner, send);
   const worker = start();
   const app = new Hono().route("/api/agent", worker.app);
-  const submit = (data = group) =>
+  const submit = (data: typeof group & { pauseId?: string } = group) =>
     app.request("/api/agent/jobs", {
       method: "POST",
       headers,
@@ -295,5 +312,52 @@ test("resuming a failed publication requires the same authorized group", async (
   await worker.settle();
   expect((await status()).status).toBe("done");
   expect(posted).toHaveLength(4);
+  expect(prepared).toHaveLength(1);
+});
+
+test("a pause needs explicit consent for each retry and resumes only the unfinished provider", async () => {
+  const { state, worker, submit, status, prepared, posted, reviewed, start } =
+    fixture();
+  state.paused = "Codex";
+  await submit();
+  await worker.settle();
+  const first = await status();
+  expect(first.status).toBe("paused");
+  expect(first.error).toContain("Codex");
+  expect(posted).toHaveLength(0);
+  await start().settle();
+  await submit();
+  await worker.settle();
+  expect(prepared).toHaveLength(1);
+
+  state.paused = "Claude";
+  await submit({ ...group, pauseId: first.pauseId });
+  await worker.settle();
+  const second = await status();
+  expect(second).toMatchObject({ status: "paused", fixRun, tip: fix });
+  expect(second.error).toContain("Claude");
+  expect(second.reviewRun).toBeUndefined();
+  expect(posted).toHaveLength(2);
+  expect((await submit({ ...group, pauseId: first.pauseId })).status).toBe(409);
+
+  state.paused = "";
+  await submit({ ...group, pauseId: second.pauseId });
+  await worker.settle();
+  expect(await status()).toMatchObject({ status: "done", fixRun, reviewRun });
+  expect(prepared).toHaveLength(2);
+  expect(state.pushes).toBe(1);
+  expect(reviewed).toEqual([initial + ".." + fix, initial + ".." + fix]);
+  expect(posted).toHaveLength(4);
+});
+
+test("a moved PR cannot restart paused Codex", async () => {
+  const { state, worker, submit, status, prepared } = fixture();
+  state.paused = "Codex";
+  await submit();
+  await worker.settle();
+  state.head = next;
+  await submit({ ...group, pauseId: (await status()).pauseId });
+  await worker.settle();
+  expect((await status()).error).toContain("PR moved");
   expect(prepared).toHaveLength(1);
 });

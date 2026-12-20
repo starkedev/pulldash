@@ -14,7 +14,8 @@ type Reply = { root: number; reply: number };
 type Group = { head: string; baseline: string; replies: Reply[] };
 type Job = Group & {
   id: string;
-  status: "running" | "failed" | "done";
+  status: "running" | "paused" | "failed" | "done";
+  pauseId?: string;
   stage: string;
   error?: string;
   retryable?: boolean;
@@ -99,6 +100,36 @@ const AgentContext = createContext<{
   jobs: Job[];
   bar: ReactNode;
 }>({ pending: [], jobs: [], bar: null });
+export function ResumeGroup({
+  job,
+  busy,
+  stale,
+  onResume,
+}: {
+  job: Pick<Job, "status" | "retryable" | "pauseId" | "tip">;
+  busy: boolean;
+  stale: boolean;
+  onResume: () => void;
+}) {
+  const paused = job.status === "paused" && job.pauseId;
+  if (!paused && !(job.status === "failed" && job.retryable)) return null;
+  // A pushed fix makes the mounted diff stale. Claude can still check the
+  // saved patch because the server verifies its tip again before resuming.
+  return (
+    <button
+      className={button}
+      disabled={busy || (stale && !(paused && job.tip))}
+      onClick={onResume}
+    >
+      {paused
+        ? job.tip
+          ? "Resume Claude review"
+          : "Retry Codex fix"
+        : "Resume group"}
+    </button>
+  );
+}
+
 export function AgentBar() {
   return useContext(AgentContext).bar;
 }
@@ -327,7 +358,12 @@ function AgentSession({
       if (activeScope.current === scope) setBusy(false);
     }
   }
-  async function submit({ head, baseline, replies }: Group) {
+  async function submit({
+    head,
+    baseline,
+    replies,
+    pauseId,
+  }: Group & { pauseId?: string }) {
     setBusy(true);
     setError("");
     try {
@@ -337,6 +373,7 @@ function AgentSession({
         head,
         baseline,
         replies,
+        pauseId,
       });
       if (activeScope.current !== scope) return;
       accept([job, ...jobs.filter((j) => j.id !== job.id)]);
@@ -387,7 +424,8 @@ function AgentSession({
           </span>
         )}
         Agent review · {group.replies.length} queued{" "}
-        {running ? "· Running" : ""} {error ? "· Needs attention" : ""}
+        {running ? "· Running" : jobs[0]?.status === "paused" ? "· Paused" : ""}{" "}
+        {error ? "· Needs attention" : ""}
       </summary>
       <div className="px-4 pb-3 space-y-2">
         {!loaded && (
@@ -520,14 +558,13 @@ function AgentSession({
                     <span className="text-destructive">{job.error}</span>
                   )}
                 </div>
-                {job.status === "failed" && job.retryable && (
-                  <button
-                    className={button}
-                    disabled={locked}
-                    onClick={() => submit(job)}
-                  >
-                    Resume group
-                  </button>
+                {jobs[0].id === job.id && (
+                  <ResumeGroup
+                    job={job}
+                    busy={busy || running}
+                    stale={stale}
+                    onResume={() => submit(job)}
+                  />
                 )}
                 {job.patch && <AgentPatch job={job} />}
               </div>
