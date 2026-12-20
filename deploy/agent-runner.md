@@ -14,14 +14,16 @@ Create a dedicated empty T3 project for structured responses. Restrict tool and 
 
 Set these values privately in the service environment.
 
-| Setting                       | Purpose                                                                                                          |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `PULLDASH_AGENT_GITHUB_TOKEN` | Repository-scoped token with contents and pull request read/write permissions                                    |
-| `PULLDASH_AGENT_T3_PROJECT`   | Dedicated T3 project ID or absolute project path                                                                 |
-| `PULLDASH_AGENT_CODEX_MODEL`  | Optional Codex model override. Defaults to Board’s `gpt-6.3-astra`                                               |
-| `PULLDASH_AGENT_CLAUDE_MODEL` | Optional Claude model override. Defaults to Board’s `claude-opus-5-5`                                            |
-| `PULLDASH_AGENT_TEST_IMAGE`   | Full lowercase 64-character local Podman image ID, with the toolchain and offline dependencies already installed |
-| `PULLDASH_AGENT_TEST_COMMAND` | Trusted command for the repository, run with `/bin/sh -ec` in a writable copy at `/work`                         |
+| Setting                       | Purpose                                                                                                                                       |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PULLDASH_AGENT_GITHUB_TOKEN` | Token scoped to the configured repositories with contents and pull request read/write permissions                                             |
+| `PULLDASH_AGENT_T3_PROJECT`   | Dedicated T3 project ID or absolute project path                                                                                              |
+| `PULLDASH_AGENT_CODEX_MODEL`  | Optional Codex model override. Defaults to Board’s `gpt-6.3-astra`                                                                            |
+| `PULLDASH_AGENT_CLAUDE_MODEL` | Optional Claude model override. Defaults to Board’s `claude-opus-5-5`                                                                         |
+| `PULLDASH_AGENT_TEST_IMAGE`   | Single-repository mode only. Full lowercase 64-character local Podman image ID, with the toolchain and offline dependencies already installed |
+| `PULLDASH_AGENT_TEST_COMMAND` | Single-repository mode only. Trusted command for the repository, run with `/bin/sh -ec` in a writable copy at `/work`                         |
+
+For multiple repositories, set [`PULLDASH_AGENT_REPOS_FILE`](README.md#5-optional-agent-review-groups). Each entry supplies the pinned image and command for that repository. The worker ignores the single-repository test settings in this mode.
 
 Run the service under an unprivileged Linux account with Git and rootless Podman in `/usr/bin`, working cgroup limits and a private temporary directory. Use an image with a shell, `cp`, and no credentials or inherited volumes. Tests have no network, a 2 GiB workspace, 4 GiB memory, two CPUs and nine minutes. A test failure stops the push. Verify isolation with `PULLDASH_CANARY_IMAGE` set to the full local Ubuntu image ID when running `bun test src/node/agent/runner.test.ts`.
 

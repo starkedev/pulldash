@@ -1,24 +1,27 @@
 import { ProviderPaused, type Run } from "./t3";
+import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import { type TestProfile, CheckFailed } from "./runner";
 import { Database } from "bun:sqlite";
 import { timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 
 type Config = {
-  repo: string;
   author: string;
-  prefix: string;
   origin: string;
   key: string;
   token: string;
 };
+type Target = { repo: string; prefix: string; profile?: TestProfile };
 type Runner = {
   prepare(
     repo: string,
     branch: string,
     head: string,
     baseline: string,
-    context: string
+    context: string,
+    profile?: TestProfile
   ): Promise<{
     run: Run<"Codex" | "agy">;
     tip: string;
@@ -109,7 +112,7 @@ async function readJSON(response: Response) {
 }
 
 function github(
-  config: Config,
+  config: Config & Target,
   send: (url: string, init: RequestInit) => Promise<Response>
 ) {
   async function request<T>(path: string, body?: string): Promise<T> {
@@ -149,7 +152,11 @@ function github(
       head: {
         sha: string;
         ref: string;
-        repo: { full_name: string; default_branch: string } | null;
+        repo: {
+          full_name: string;
+          default_branch: string;
+          archived: boolean;
+        } | null;
       };
       base: { ref: string };
       commits: number;
@@ -159,6 +166,7 @@ function github(
       data.state === "open" &&
         data.user.login === config.author &&
         h.repo?.full_name === config.repo &&
+        h.repo.archived === false &&
         h.ref.startsWith(config.prefix) &&
         h.ref !== data.base.ref &&
         h.ref !== h.repo.default_branch &&
@@ -287,17 +295,32 @@ function history(db: Database, repo: string) {
 }
 
 export function createWorker(
-  config: Config,
+  config: Config & (Target | { targets: Target[] }),
   db: Database,
   runner: Runner,
   send: (url: string, init: RequestInit) => Promise<Response> = fetch,
   wait: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms)
 ) {
-  const gh = github(config, send);
-  const store = history(db, config.repo);
+  const targets = "targets" in config ? config.targets : [config];
+  const repositories = new Map(
+    targets.map((target) => [
+      target.repo,
+      {
+        gh: github({ ...config, ...target }, send),
+        store: history(db, target.repo),
+        profile: target.profile,
+      },
+    ])
+  );
+  function repository(repo: unknown) {
+    const selected = typeof repo === "string" && repositories.get(repo);
+    check(selected, "Invalid repository.");
+    return selected;
+  }
   const active = new Set<Promise<void>>();
   async function run(record: RecordData, resuming: boolean) {
     const j = record.job;
+    const { gh, store, profile } = repository(j.repo);
     function checkpoint(stage: string) {
       j.stage = stage;
       store.save(record);
@@ -373,7 +396,8 @@ export function createWorker(
           record.branch,
           j.head,
           j.baseline,
-          record.context
+          record.context,
+          profile
         );
         try {
           check(
@@ -448,7 +472,7 @@ export function createWorker(
       j.status = "failed";
       j.retryable = !!j.tip;
       j.error =
-        error instanceof Problem
+        error instanceof Problem || error instanceof CheckFailed
           ? error.message
           : "Stopped during " +
             j.stage +
@@ -460,7 +484,12 @@ export function createWorker(
     const task = run(record, resuming).finally(() => active.delete(task));
     active.add(task);
   }
-  for (const record of store.active()) launch(record, true);
+  for (const [repo, { store }] of repositories) {
+    for (const record of store.active()) {
+      check(record.job.repo === repo, "Inconsistent stored repository.");
+      launch(record, true);
+    }
+  }
   const app = new Hono();
   app.onError((err, c) =>
     err instanceof Problem
@@ -468,7 +497,7 @@ export function createWorker(
       : c.json({ error: "Agent service unavailable." }, 503)
   );
   app.get("/enabled", (c) =>
-    c.json({ enabled: c.req.query("repo") === config.repo })
+    c.json({ enabled: repositories.has(c.req.query("repo") ?? "") })
   );
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -490,17 +519,16 @@ export function createWorker(
       );
     return next();
   });
-  function target(repo: unknown, pr: unknown): asserts pr is number {
-    check(repo === config.repo && positive(pr), "Invalid repository or PR.");
-  }
   app.get("/status", (c) => {
     const pr = Number(c.req.query("pr"));
-    target(c.req.query("repo"), pr);
+    check(positive(pr), "Invalid PR.");
+    const { store } = repository(c.req.query("repo"));
     return c.json({ jobs: store.recent(pr, c.req.query("summary") === "1") });
   });
   app.get("/preflight", async (c) => {
     const pr = Number(c.req.query("pr"));
-    target(c.req.query("repo"), pr);
+    check(positive(pr), "Invalid PR.");
+    const { store, gh } = repository(c.req.query("repo"));
     const { head, commits, suggested } = await gh.inspect(
       pr,
       (c.req.query("roots") ?? "").split(",").map(Number)
@@ -523,7 +551,8 @@ export function createWorker(
         .catch(() => null);
       check(input, "Missing group.");
       const { pr, repo, head, baseline } = input;
-      target(repo, pr);
+      check(positive(pr), "Invalid PR.");
+      const { store, gh } = repository(repo);
       check(
         sha(head) &&
           sha(baseline) &&
@@ -637,8 +666,44 @@ export function createWorker(
   return { app, settle: () => Promise.all([...active]) };
 }
 
+const allowed = new Set([
+  "starkedev/stayble",
+  "starkedev/relay",
+  "starkedev/.loom",
+  "starkedev/pulldash",
+  "starkedev/sharedle",
+]);
+
+export function parseRepositories(value: unknown): Target[] {
+  check(
+    value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      Object.keys(value).length,
+    "Expected a nonempty repository map."
+  );
+  return Object.entries(value).map(([repo, profile]) => {
+    check(allowed.has(repo), "Repository is outside the agent allowlist.");
+    check(
+      profile &&
+        typeof profile.image === "string" &&
+        /^[0-9a-f]{64}$/.test(profile.image) &&
+        typeof profile.command === "string" &&
+        profile.command.trim() &&
+        !profile.command.includes("\0"),
+      "Missing or invalid pinned test image or command for " + repo
+    );
+    return {
+      repo,
+      prefix: "",
+      profile: { image: profile.image, command: profile.command },
+    };
+  });
+}
+
 export function agentRoutes(env: NodeJS.ProcessEnv = process.env) {
-  if (!env.PULLDASH_AGENT_REPO)
+  const file = env.PULLDASH_AGENT_REPOS_FILE;
+  if (file === undefined && !env.PULLDASH_AGENT_REPO)
     return new Hono()
       .get("/enabled", (c) => c.json({ enabled: false }))
       .all("*", (c) => c.json({ error: "Agent disabled." }, 404));
@@ -647,18 +712,31 @@ export function agentRoutes(env: NodeJS.ProcessEnv = process.env) {
     check(value, "Missing agent setting " + name);
     return value;
   }
+  let targets: Target[];
+  if (file !== undefined) {
+    check(
+      isAbsolute(file) && !env.PULLDASH_AGENT_REPO,
+      "Use only an absolute repository file or a single repository."
+    );
+    targets = parseRepositories(JSON.parse(readFileSync(file, "utf8")));
+  } else {
+    const repo = setting("REPO");
+    const prefix = setting("BRANCH_PREFIX");
+    check(
+      /^[\w-]+\/[\w.-]+$/.test(repo) && prefix.endsWith("/"),
+      "Invalid repository or branch prefix."
+    );
+    targets = [{ repo, prefix }];
+  }
   const config = {
-    repo: setting("REPO"),
+    targets,
     author: setting("AUTHOR"),
-    prefix: setting("BRANCH_PREFIX"),
     origin: setting("ORIGIN"),
     key: setting("KEY"),
     token: setting("GITHUB_TOKEN"),
   };
   check(
-    /^[\w-]+\/[\w.-]+$/.test(config.repo) &&
-      config.key.length >= 32 &&
-      config.prefix.endsWith("/") &&
+    config.key.length >= 32 &&
       config.origin.startsWith("https://") &&
       new URL(config.origin).origin === config.origin,
     "Invalid agent settings."

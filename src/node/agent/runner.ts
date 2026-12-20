@@ -194,24 +194,44 @@ type Adapters = {
   test: (source: string) => Promise<void>;
 };
 
+export type TestProfile = { image: string; command: string };
+export class CheckFailed extends Error {
+  constructor(repo: string) {
+    super(
+      "Repository checks failed for " +
+        repo +
+        ". Verify the pinned image, dependencies and test command. No fix was pushed."
+    );
+  }
+}
 export async function prepare(
   repo: string,
   branch: string,
   head: string,
   baseline: string,
-  context: string
+  context: string,
+  profile?: TestProfile
 ) {
-  if (!/^[\w-]+\/[\w.-]+$/.test(repo) || repo.split("/")[1].startsWith("."))
+  if (
+    !/^[\w-]+\/[\w.-]+$/.test(repo) ||
+    (repo.split("/")[1].startsWith(".") && repo !== "starkedev/.loom")
+  )
     throw new Error("Invalid repository");
   session("Claude");
-  const image = required("PULLDASH_AGENT_TEST_IMAGE");
-  const tests = required("PULLDASH_AGENT_TEST_COMMAND");
+  const image = profile?.image ?? required("PULLDASH_AGENT_TEST_IMAGE");
+  const tests = profile?.command ?? required("PULLDASH_AGENT_TEST_COMMAND");
   return prepareChange(
     {
       remote: `https://github.com/${repo}.git`,
       token: required("PULLDASH_AGENT_GITHUB_TOKEN"),
       propose: codex(),
-      test: (path) => runTests(path, image, tests),
+      test: async (path) => {
+        try {
+          await runTests(path, image, tests);
+        } catch {
+          throw new CheckFailed(repo);
+        }
+      },
     },
     branch,
     head,

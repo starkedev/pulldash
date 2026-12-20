@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { Hono } from "hono";
 import { ProviderPaused } from "./t3";
 import { Database } from "bun:sqlite";
-import { agentRoutes, createWorker } from "./jobs";
+import { agentRoutes, createWorker, parseRepositories } from "./jobs";
 const config = {
   repo: "owner/project",
   author: "owner",
@@ -40,7 +40,7 @@ const reviewRun = {
   runId: "check",
 };
 const query = "?repo=owner/project&pr=1";
-function fixture() {
+function fixture(targets?: ReturnType<typeof parseRepositories>) {
   const db = new Database(":memory:");
   const state = {
     head: initial,
@@ -48,6 +48,9 @@ function fixture() {
     login: "owner",
     lost: false,
     branch: "feature/test",
+    archived: false,
+    fork: false,
+    author: config.author,
     stale: false,
     paused: "",
     pushes: 0,
@@ -57,6 +60,7 @@ function fixture() {
     loseReview: false,
   };
   const prepared: string[] = [];
+  const selected: unknown[] = [];
   const reviewed: string[] = [];
   const posted: {
     id: number;
@@ -70,8 +74,10 @@ function fixture() {
       _branch: string,
       head: string,
       baseline: string,
-      context: string
+      context: string,
+      profile?: unknown
     ) {
+      selected.push([_repo, profile]);
       prepared.push(context);
       if (state.paused === "Codex") throw new ProviderPaused("Codex");
       if (state.stale) state.head = next;
@@ -121,11 +127,17 @@ function fixture() {
       if (lagging) state.oldHeadReads--;
       return Response.json({
         state: "open",
-        user: { login: config.author },
+        user: { login: state.author },
         head: {
           sha: lagging ? initial : state.head,
           ref: state.branch,
-          repo: { full_name: config.repo, default_branch: "main" },
+          repo: {
+            full_name: state.fork
+              ? "someone/fork"
+              : path.split("/").slice(2, 4).join("/"),
+            default_branch: "main",
+            archived: state.archived,
+          },
         },
         base: { ref: "main" },
         commits: commits.length,
@@ -166,7 +178,14 @@ function fixture() {
     }
     throw Error(path);
   }
-  const start = () => createWorker(config, db, runner, send, async () => {});
+  const start = () =>
+    createWorker(
+      targets ? { ...config, targets } : config,
+      db,
+      runner,
+      send,
+      async () => {}
+    );
   const worker = start();
   const app = new Hono().route("/api/agent", worker.app);
   const submit = (data: typeof group & { pauseId?: string } = group) =>
@@ -191,6 +210,7 @@ function fixture() {
     ).jobs[0];
   return {
     worker,
+    selected,
     db,
     start,
     submit,
@@ -457,4 +477,95 @@ test("a lagging PR head after a successful push does not repeat the fix", async 
     expect(prepared).toHaveLength(1);
     expect(posted).toHaveLength(reads === 2 ? 4 : 0);
   }
+});
+
+test("the repo file accepts only the five approved remotes with pinned checks", () => {
+  const profile = { image: "a".repeat(64), command: "bun test" };
+  const entries = ["stayble", "relay", ".loom", "pulldash", "sharedle"].map(
+    (name) => ["starkedev/" + name, profile]
+  );
+  expect(parseRepositories(Object.fromEntries(entries))).toHaveLength(5);
+  for (const bad of [
+    null,
+    {},
+    [],
+    { "starkedev/board": profile },
+    { "aidan-starke/relay": profile },
+    { "starkedev/relay": { ...profile, command: " " } },
+    { "starkedev/sharedle": { ...profile, image: "latest" } },
+  ])
+    expect(() => parseRepositories(bad)).toThrow();
+  expect(() =>
+    agentRoutes({ PULLDASH_AGENT_REPOS_FILE: "relative" })
+  ).toThrow();
+  expect(() =>
+    agentRoutes({
+      PULLDASH_AGENT_REPOS_FILE: "/unused",
+      PULLDASH_AGENT_REPO: config.repo,
+    })
+  ).toThrow();
+});
+
+test("two repositories use independent checks, claims and review baselines for the same PR and reply numbers", async () => {
+  const loom = "starkedev/.loom",
+    relay = "starkedev/relay";
+  const profiles = {
+    [loom]: { image: "a".repeat(64), command: "loom checks" },
+    [relay]: { image: "b".repeat(64), command: "relay checks" },
+  };
+  const { worker, start, selected, state, submit } = fixture(
+    parseRepositories(profiles)
+  );
+  const read = async (repo: string, path: string) =>
+    worker.app.request("/" + path + "?repo=" + repo + "&pr=1&roots=1,3", {
+      headers,
+    });
+  expect(await (await read(loom, "enabled")).json()).toEqual({ enabled: true });
+  expect(await (await read("starkedev/pulldash", "enabled")).json()).toEqual({
+    enabled: false,
+  });
+  expect((await read(config.repo, "status")).status).toBe(409);
+  expect((await submit()).status).toBe(409);
+  state.branch = "bugfix";
+  for (const flag of ["archived", "fork"] as const) {
+    state[flag] = true;
+    expect((await submit({ ...group, repo: loom })).status).toBe(409);
+    state[flag] = false;
+  }
+  state.author = "other";
+  expect((await submit({ ...group, repo: loom })).status).toBe(409);
+  state.author = config.author;
+  expect((await submit({ ...group, repo: loom })).status).toBe(202);
+  await worker.settle();
+  expect((await (await read(loom, "preflight")).json()).baseline).toBe(fix);
+  expect((await (await read(relay, "preflight")).json()).baseline).toBeNull();
+  expect((await (await read(relay, "status")).json()).jobs).toHaveLength(0);
+  state.head = initial;
+  state.tip = next;
+  state.lost = true;
+  expect((await submit({ ...group, repo: relay })).status).toBe(202);
+  await worker.settle();
+  expect(selected).toEqual([
+    [loom, profiles[loom]],
+    [relay, profiles[relay]],
+  ]);
+  expect((await (await read(relay, "status")).json()).jobs[0].status).toBe(
+    "failed"
+  );
+  expect((await (await read(loom, "status")).json()).jobs[0].status).toBe(
+    "done"
+  );
+  const restarted = start();
+  const result = await restarted.app.request("/jobs", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ...group, repo: relay }),
+  });
+  expect(result.status).toBe(200);
+  await restarted.settle();
+  expect((await (await read(relay, "status")).json()).jobs[0]).toMatchObject({
+    status: "done",
+    tip: next,
+  });
+  expect((await (await read(loom, "status")).json()).jobs[0].tip).toBe(fix);
 });
