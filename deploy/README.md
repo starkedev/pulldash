@@ -77,7 +77,7 @@ Theme CSS variables available inside preview blocks: `--pd-bg`, `--pd-surface`, 
 
 ## 5. Optional agent review groups
 
-The Bun server leaves agent work disabled unless you set `PULLDASH_AGENT_REPO`. Configure [the T3 runner and its isolated test image](agent-runner.md) first. Pulldash uses the Codex and Claude subscriptions already signed in through T3. No model API keys are required. Only enable this on a trusted repository where you have permission to send source code and review comments to OpenAI and Anthropic. Submitting a group authorizes a tested push to the PR branch and GitHub replies in each selected thread.
+The Bun server leaves agent work disabled unless you set `PULLDASH_AGENT_REPO`. Configure [the T3 runner and its isolated test image](agent-runner.md) first. Pulldash uses the Codex, Claude and agy (Antigravity) subscriptions already signed in through T3. No model API keys are required. Only enable this on a trusted repository where you have permission to send source code and review comments to OpenAI, Anthropic and Google. Submitting a group authorizes a tested push to the PR branch and GitHub replies in each selected thread.
 
 Set these values in the private service environment. Use one worker process and one private database per repository and operator.
 
@@ -93,8 +93,8 @@ Set these values in the private service environment. Use one worker process and 
 
 Keep the public site behind access control. Preserve the browser's Origin and Referer headers. Restart the Bun service after configuration. Only the configured origin can unlock the worker. Forks and default or base branches are excluded.
 
-Queue up to 30 replies in one PR. Queuing publishes the replies to GitHub. Submit the group once you have checked the starting commit. The worker records the reviewed commit after publishing Claude's result. Further groups use that commit. Rewritten history, incomplete commit lists and oversized inputs stop the run.
+Queue up to 30 replies in one PR. Queuing publishes the replies to GitHub. Submit the group once you have checked the starting commit. The worker records the reviewed commit after publishing the review. Further groups use that commit. Rewritten history, incomplete commit lists and oversized inputs stop the run.
 
-If T3 cannot use a subscription, the group pauses. Check sign-in and usage limits in T3. Resume the latest group in Pulldash. Before a fix, the worker checks the branch and retries Codex. After a push, it resumes Claude on the saved patch. It never switches to a paid API. A newer group supersedes an older pause.
+When T3 confirms a Codex or Claude usage limit, agy automatically takes over that step. Each review uses a fresh thread, even when agy also made the fix. Other provider failures or an unavailable fallback pause the group. Check sign-in and usage limits in T3. Resume the latest group in Pulldash. Before a fix, the worker checks the branch and retries the fix. After a push, it resumes the review on the saved patch. It never switches to a paid API. A newer group supersedes an older pause.
 
 If a publication or review fails after a push, check the remote branch and thread. Resume the latest failed group to verify the pushed commit and reconcile any outstanding comment. The worker will not repeat an uncertain push or comment. If it cannot confirm the outcome, inspect the PR before starting a fresh group. A restart resumes interrupted jobs from recorded checkpoints. Keep the database across restarts.

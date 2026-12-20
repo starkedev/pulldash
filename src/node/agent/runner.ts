@@ -35,7 +35,7 @@ export async function review(
       reviewInput(context, patch)
   );
   if (typeof output.text !== "string" || !output.text.trim())
-    throw new ProviderPaused("Claude");
+    throw new ProviderPaused(run.provider);
   return { text: bounded(output.text.trim(), 24000), run };
 }
 
@@ -44,14 +44,16 @@ type Proposal = {
   read: string[];
   edits: Edit[];
   summary: string;
-  run: Run<"Codex">;
+  run: Run<"Codex" | "agy">;
 };
 export function codex(ask = session("Codex")) {
-  return async (input: string): Promise<Proposal> => {
-    const { output, run } = await ask(
+  return async (input: string, restart?: () => string): Promise<Proposal> => {
+    const instructions =
       safety +
-        "Address the operator replies marked selected=true as one fix. Request necessary tracked files via read with edits=[] and you will receive their contents here. Then return read=[] and minimal exact, unique before/after replacements against the files read, in order. For a new file use empty before. Add regression coverage where appropriate. Give a short summary addressing each concern, or explain why no edits are needed. Do not claim tests or a push. No secrets.\n" +
-        bounded(input)
+      "Address the operator replies marked selected=true as one fix. Request necessary tracked files via read with edits=[] and you will receive their contents here. Then return read=[] and minimal exact, unique before/after replacements against the files read, in order. For a new file use empty before. Add regression coverage where appropriate. Give a short summary addressing each concern, or explain why no edits are needed. Do not claim tests or a push. No secrets.\n";
+    const { output, run } = await ask(
+      instructions + bounded(input),
+      restart ? () => instructions + bounded(restart()) : undefined
     );
     if (
       !Array.isArray(output.read) ||
@@ -65,7 +67,7 @@ export function codex(ask = session("Codex")) {
           typeof e.after === "string"
       )
     )
-      throw new ProviderPaused("Codex");
+      throw new ProviderPaused(run.provider);
     return {
       read: output.read,
       edits: output.edits,
@@ -283,16 +285,22 @@ export async function prepareChange(
     }
     const contents = new Map<string, string>();
     const changed = new Set<string>();
-    let run: Run<"Codex"> | undefined;
+    let run: Run<"Codex" | "agy"> | undefined;
     let summary = "";
+    const fullInput = () =>
+      bounded(
+        JSON.stringify({
+          context,
+          paths: [...files.keys()],
+          contents: Object.fromEntries(contents),
+        })
+      );
     for (let round = 0; round < 6; round++) {
       const result = await adapters.propose(
-        bounded(
-          JSON.stringify({
-            ...(round === 0 ? { context, paths: [...files.keys()] } : {}),
-            contents: Object.fromEntries(contents),
-          })
-        )
+        round === 0
+          ? fullInput()
+          : bounded(JSON.stringify({ contents: Object.fromEntries(contents) })),
+        fullInput
       );
       if (result.read.length) {
         if (result.read.length > 20 || result.edits.length)
@@ -350,7 +358,7 @@ export async function prepareChange(
       tip = (
         await git([
           "-c",
-          "user.name=Pulldash (Codex)",
+          `user.name=Pulldash (${run.provider})`,
           "-c",
           "user.email=pulldash@users.noreply.github.com",
           "commit-tree",

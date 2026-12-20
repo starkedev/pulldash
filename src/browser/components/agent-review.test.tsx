@@ -25,6 +25,8 @@ test("a restored queue drops only acknowledged reply IDs and keeps new work in t
     comments: [
       { id: 10, provider: "Codex" as const },
       { id: 11, provider: "Claude" as const },
+      { id: 12, provider: "agy" as const, role: "fix" as const },
+      { id: 13, provider: "agy" as const, role: "review" as const },
     ],
   };
   expect(remaining(group, [])).toBe(group);
@@ -33,8 +35,10 @@ test("a restored queue drops only acknowledged reply IDs and keeps new work in t
   expect(
     remaining({ ...group, replies: [...group.replies, next] }, [job]).replies
   ).toEqual([next]);
-  expect(agentLabel([job], 10)).toBe("Codex");
-  expect(agentLabel([job], 11)).toBe("Claude");
+  expect(agentLabel([job], 10)).toBe("Codex · Fix");
+  expect(agentLabel([job], 11)).toBe("Claude · Review");
+  expect(agentLabel([job], 12)).toBe("agy · Fix");
+  expect(agentLabel([job], 13)).toBe("agy · Review");
   expect(agentLabel([job], 2)).toBeUndefined();
 });
 
@@ -69,7 +73,7 @@ test("status polling retains only patches for matching job IDs", () => {
   ]);
 });
 
-test("a stale full diff permits resuming only the saved Claude review", () => {
+test("a stale full diff permits resuming only the saved review", () => {
   const render = (tip?: string) =>
     renderToStaticMarkup(
       <ResumeGroup
@@ -80,6 +84,6 @@ test("a stale full diff permits resuming only the saved Claude review", () => {
       />
     );
   expect(render()).toContain(" disabled=");
-  expect(render("pushed")).toContain("Resume Claude review");
+  expect(render("pushed")).toContain("Resume review");
   expect(render("pushed")).not.toContain(" disabled=");
 });

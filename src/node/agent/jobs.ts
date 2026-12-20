@@ -20,7 +20,7 @@ type Runner = {
     baseline: string,
     context: string
   ): Promise<{
-    run: Run<"Codex">;
+    run: Run<"Codex" | "agy">;
     tip: string;
     summary: string;
     patch: string;
@@ -30,7 +30,7 @@ type Runner = {
   review(
     context: string,
     patch: string
-  ): Promise<{ text: string; run: Run<"Claude"> }>;
+  ): Promise<{ text: string; run: Run<"Claude" | "agy"> }>;
 };
 type Reply = { root: number; reply: number };
 type RequestData = {
@@ -40,19 +40,20 @@ type RequestData = {
   baseline: string;
   replies: Reply[];
 };
-type Provider = "Codex" | "Claude";
+type Provider = "Codex" | "Claude" | "agy";
+type Role = "fix" | "review";
 type Job = RequestData & {
   id: string;
   status: "running" | "paused" | "failed" | "done";
   pauseId?: string;
-  fixRun?: Run<"Codex">;
-  reviewRun?: Run<"Claude">;
+  fixRun?: Run<"Codex" | "agy">;
+  reviewRun?: Run<"Claude" | "agy">;
   stage: string;
   error?: string;
   retryable?: boolean;
   tip?: string;
   patch?: string;
-  comments: { id: number; provider: Provider }[];
+  comments: { id: number; provider: Provider; role: Role }[];
 };
 type RecordData = {
   job: Job;
@@ -296,7 +297,7 @@ export function createWorker(
         "PR moved. Check the branch before submitting again."
       );
     }
-    async function publish(run: Run<Provider>, text: string) {
+    async function publish(role: Role, run: Run<Provider>, text: string) {
       const { provider } = run;
       check(
         text.trim() && text.length < 60000,
@@ -304,21 +305,10 @@ export function createWorker(
       );
       const roots = rootsOf(j.replies);
       const published = j.comments.filter(
-        (c) => c.provider === provider
+        (c) => (c.role ?? (c.provider === "Claude" ? "review" : "fix")) === role
       ).length;
       for (const root of roots.slice(published)) {
-        const body =
-          "**" +
-          provider +
-          "**\n\n" +
-          text +
-          "\n\n<!-- pulldash " +
-          j.id +
-          " " +
-          root +
-          " " +
-          provider +
-          " -->";
+        const body = `**${provider} · ${role === "fix" ? "Fix" : "Review"}**\n\n${text}\n\n<!-- pulldash ${j.id} ${root} ${role} ${provider} -->`;
         let comment: Comment | undefined;
         if (record.pending) {
           check(
@@ -338,7 +328,7 @@ export function createWorker(
           comment = matches[0];
         } else {
           record.pending = { root, body };
-          checkpoint("Publishing " + provider + " reply");
+          checkpoint("Publishing " + provider + " " + role);
           comment = await gh.reply(j.pr, root, body);
         }
         check(
@@ -348,7 +338,7 @@ export function createWorker(
             comment.body === body,
           "Could not verify published reply."
         );
-        j.comments.push({ id: comment.id, provider });
+        j.comments.push({ id: comment.id, provider, role });
         delete record.pending;
         store.save(record);
       }
@@ -365,7 +355,8 @@ export function createWorker(
         );
         try {
           check(
-            result.run.provider === "Codex" &&
+            (result.run.provider === "Codex" ||
+              result.run.provider === "agy") &&
               result.run.runId &&
               result.run.threadId &&
               sha(result.tip) &&
@@ -400,13 +391,15 @@ export function createWorker(
             j.tip +
             ").\n\n"
           : "";
-      await publish(j.fixRun, link + record.summary);
+      await publish("fix", j.fixRun, link + record.summary);
       if (j.patch) {
         if (!record.findings) {
-          checkpoint("Claude reviewing changes");
+          checkpoint("Reviewing changes");
           const review = await runner.review(record.reviewContext, j.patch);
           check(
-            review.run.provider === "Claude" &&
+            (review.run.provider === "Claude" ||
+              review.run.provider === "agy") &&
+              review.run.threadId !== j.fixRun.threadId &&
               review.run.runId &&
               review.run.threadId,
             "Unverified review."
@@ -417,13 +410,14 @@ export function createWorker(
         }
         await verify(j.tip);
         check(j.reviewRun, "Missing review attribution.");
-        await publish(j.reviewRun, record.findings);
+        await publish("review", j.reviewRun, record.findings);
       }
       j.status = "done";
       checkpoint("Complete");
     } catch (error) {
       if (error instanceof ProviderPaused) {
         j.status = "paused";
+        j.stage = error.provider + (j.tip ? " review" : " fix");
         j.pauseId = crypto.randomUUID();
         j.error = error.message;
         store.save(record);
@@ -543,6 +537,10 @@ export function createWorker(
           );
           const retryCodex = paused && !prior.job.tip;
           prior.job.status = "running";
+          if (paused)
+            prior.job.stage = retryCodex
+              ? "Preparing fix"
+              : "Reviewing changes";
           delete prior.job.pauseId;
           delete prior.job.retryable;
           delete prior.job.error;
@@ -585,11 +583,11 @@ export function createWorker(
       const job: Job = {
         ...data,
         id: crypto.randomUUID(),
-        stage: "Codex working",
+        stage: "Preparing fix",
         status: "running",
         comments: [],
       };
-      // Only the incremental patch supplies code to Claude, never the old hunk.
+      // Only the incremental patch supplies code to the reviewer, never the old hunk.
       const reviewContext = JSON.stringify(
         info.threads.map(({ first, replies: thread }) => ({
           path: first.path,

@@ -12,7 +12,10 @@ import { useCanWrite } from "../contexts/auth";
 
 type Reply = { root: number; reply: number };
 type Group = { head: string; baseline: string; replies: Reply[] };
+type Provider = "Codex" | "Claude" | "agy";
 type Job = Group & {
+  fixRun?: { provider: Provider };
+  reviewRun?: { provider: Provider };
   id: string;
   status: "running" | "paused" | "failed" | "done";
   pauseId?: string;
@@ -21,7 +24,7 @@ type Job = Group & {
   retryable?: boolean;
   tip?: string;
   patch?: string;
-  comments: { id: number; provider: "Codex" | "Claude" }[];
+  comments: { id: number; provider: Provider; role?: "fix" | "review" }[];
 };
 type Range = {
   head: string;
@@ -69,7 +72,17 @@ export function withCachedPatches(previous: Job[], summary: Job[]) {
 export function agentLabel(jobs: Job[], id: number) {
   for (const job of jobs) {
     const comment = job.comments.find((c) => c.id === id);
-    if (comment) return comment.provider;
+    if (comment) {
+      const role =
+        comment.role ??
+        (comment.provider === "Claude"
+          ? "review"
+          : comment.provider === "Codex"
+            ? "fix"
+            : undefined);
+      if (role)
+        return comment.provider + (role === "review" ? " · Review" : " · Fix");
+    }
   }
 }
 
@@ -113,7 +126,7 @@ export function ResumeGroup({
 }) {
   const paused = job.status === "paused" && job.pauseId;
   if (!paused && !(job.status === "failed" && job.retryable)) return null;
-  // A pushed fix makes the mounted diff stale. Claude can still check the
+  // A pushed fix makes the mounted diff stale. The reviewer can still check the
   // saved patch because the server verifies its tip again before resuming.
   return (
     <button
@@ -121,11 +134,7 @@ export function ResumeGroup({
       disabled={busy || (stale && !(paused && job.tip))}
       onClick={onResume}
     >
-      {paused
-        ? job.tip
-          ? "Resume Claude review"
-          : "Retry Codex fix"
-        : "Resume group"}
+      {paused ? (job.tip ? "Resume review" : "Retry fix") : "Resume group"}
     </button>
   );
 }
@@ -134,11 +143,9 @@ export function AgentBar() {
   return useContext(AgentContext).bar;
 }
 export function AgentBadge({ id }: { id: number }) {
-  const provider = agentLabel(useContext(AgentContext).jobs, id);
-  return provider ? (
-    <span className="rounded bg-muted px-1.5 text-xs font-medium">
-      {provider} · {provider === "Claude" ? "Review" : "Fix"}
-    </span>
+  const label = agentLabel(useContext(AgentContext).jobs, id);
+  return label ? (
+    <span className="rounded bg-muted px-1.5 text-xs font-medium">{label}</span>
   ) : null;
 }
 export function useAgentQueue(root?: number) {
@@ -459,7 +466,8 @@ function AgentSession({
         {loaded && (
           <>
             <div className="flex flex-wrap gap-2 items-center">
-              Codex makes one fix for the group. Claude checks the new diff.
+              Codex makes one fix for the group. Claude checks the new diff. If
+              either reaches its usage limit, agy takes over that step.
               <button
                 className={button}
                 disabled={busy}
@@ -544,7 +552,7 @@ function AgentSession({
                       className={button + " bg-primary text-primary-foreground"}
                       onClick={() => submit(group)}
                     >
-                      Confirm and send {group.replies.length} to Codex
+                      Confirm and send {group.replies.length} to T3
                     </button>
                   </>
                 )}
@@ -554,6 +562,8 @@ function AgentSession({
               <div className="border-t pt-2" key={job.id}>
                 <div>
                   {job.status} · {job.stage} · {job.replies.length} threads{" "}
+                  {job.fixRun && <> · Fix by {job.fixRun.provider}</>}
+                  {job.reviewRun && <> · Review by {job.reviewRun.provider}</>}
                   {job.error && (
                     <span className="text-destructive">{job.error}</span>
                   )}

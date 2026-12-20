@@ -51,6 +51,9 @@ function fixture() {
     stale: false,
     paused: "",
     pushes: 0,
+    fallback: false,
+    reuseThread: false,
+    loseReview: false,
   };
   const prepared: string[] = [];
   const reviewed: string[] = [];
@@ -72,7 +75,7 @@ function fixture() {
       if (state.paused === "Codex") throw new ProviderPaused("Codex");
       if (state.stale) state.head = next;
       return {
-        run: fixRun,
+        run: state.fallback ? { ...fixRun, provider: "agy" as const } : fixRun,
         summary: "summary",
         tip: state.tip,
         patch: baseline === state.tip ? "" : baseline + ".." + state.tip,
@@ -91,7 +94,19 @@ function fixture() {
       });
       reviewed.push(patch);
       if (state.paused === "Claude") throw new ProviderPaused("Claude");
-      return { text: "No findings.", run: reviewRun };
+      if (state.paused === "agy") throw new ProviderPaused("agy");
+      return {
+        text: "No findings.",
+        run: state.fallback
+          ? {
+              ...reviewRun,
+              provider: "agy" as const,
+              threadId: state.reuseThread
+                ? fixRun.threadId
+                : reviewRun.threadId,
+            }
+          : reviewRun,
+      };
     },
   };
   async function send(url: string, init: RequestInit) {
@@ -139,7 +154,7 @@ function fixture() {
         user: { login: config.author },
       };
       posted.push(reply);
-      if (state.lost) {
+      if (state.lost || (state.loseReview && posted.length === 3)) {
         state.lost = false;
         throw Error("connection lost");
       }
@@ -239,6 +254,7 @@ test("group and replay run once, then review only new changes, skipping a no-op"
   expect((await status()).comments).toEqual(
     ["Codex", "Codex", "Claude", "Claude"].map((provider, i) => ({
       provider,
+      role: i < 2 ? "fix" : "review",
       id: i + 100,
     }))
   );
@@ -264,7 +280,9 @@ test("group and replay run once, then review only new changes, skipping a no-op"
   ).toBe(202);
   await worker.settle();
   expect(reviewed).toEqual([initial + ".." + fix, fix + ".." + next]);
-  expect((await status()).comments).toEqual([{ id: 106, provider: "Codex" }]);
+  expect((await status()).comments).toEqual([
+    { id: 106, provider: "Codex", role: "fix" },
+  ]);
 });
 test("lost publication is reconciled after restart without another fix or duplicate", async () => {
   const { worker, submit, status, state, posted, prepared, start, db } =
@@ -360,4 +378,49 @@ test("a moved PR cannot restart paused Codex", async () => {
   await worker.settle();
   expect((await status()).error).toContain("PR moved");
   expect(prepared).toHaveLength(1);
+});
+
+test("agy can fix and review in separate threads without duplicating a lost review reply", async () => {
+  const { state, worker, submit, status, posted, prepared, reviewed } =
+    fixture();
+  state.fallback = true;
+  state.loseReview = true;
+  state.paused = "agy";
+  await submit();
+  await worker.settle();
+  const paused = await status();
+  expect(paused.stage).toBe("agy review");
+  expect(paused.status).toBe("paused");
+  state.paused = "";
+  await submit({ ...group, pauseId: paused.pauseId });
+  await worker.settle();
+  expect((await status()).status).toBe("failed");
+  await submit();
+  await worker.settle();
+  const done = await status();
+  expect(done.status).toBe("done");
+  expect(done.fixRun.threadId).not.toBe(done.reviewRun.threadId);
+  expect(done.comments).toEqual(
+    ["fix", "fix", "review", "review"].map((role, i) => ({
+      id: 100 + i,
+      role,
+      provider: "agy",
+    }))
+  );
+  expect(posted).toHaveLength(4);
+  expect(posted[0].body).toContain("1 fix agy -->");
+  expect(posted[2].body).toContain("1 review agy -->");
+  expect(prepared).toHaveLength(1);
+  expect(reviewed).toHaveLength(2);
+  expect(state.pushes).toBe(1);
+});
+
+test("a reviewer cannot reuse the fix thread", async () => {
+  const { state, worker, submit, status, posted } = fixture();
+  state.fallback = true;
+  state.reuseThread = true;
+  await submit();
+  await worker.settle();
+  expect((await status()).error).toBe("Unverified review.");
+  expect(posted).toHaveLength(2);
 });
