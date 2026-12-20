@@ -56,6 +56,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     stale: false,
     paused: "",
     pushes: 0,
+    draft: false,
     failPush: false,
     body: "please fix",
     oldHeadReads: 0,
@@ -150,6 +151,10 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     }
     if (path.endsWith("/commits"))
       return Response.json(commits.map((sha) => ({ sha })));
+    if (path.endsWith("/reviews"))
+      return Response.json([
+        { id: 8, state: state.draft ? "PENDING" : "COMMENTED" },
+      ]);
     if (path.endsWith("/comments"))
       return Response.json([
         ...[1, 3].map((id) => ({
@@ -162,6 +167,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
         ...[2, 4, 6, 8].map((id) => ({
           id,
           user: { login: state.login },
+          pull_request_review_id: 8,
           body: state.body,
           in_reply_to_id: id === 4 ? 3 : 1,
         })),
@@ -653,4 +659,14 @@ test("unconfirmed pushes stay distinct from a verified push with a failed public
     expect(job.status).toBe("failed");
     expect(job.confirmedPush).toBe(failPush ? undefined : fix);
   }
+});
+
+test("draft replies stay out of both the shared queue and worker context", async () => {
+  const { state, worker, submit, prepared } = fixture();
+  state.draft = true;
+  await expect(
+    worker.service.change(config.repo, 1, 2, false, initial)
+  ).rejects.toThrow("published reply");
+  expect((await submit()).status).toBe(409);
+  expect(prepared).toEqual([]);
 });

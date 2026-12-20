@@ -10,7 +10,7 @@ const pull = {
   changed_files: 1,
   user: { login: "me" },
 };
-function fixture(draft = false) {
+function fixture(draft = false, missing = false) {
   const writes: { url: string; body: any }[] = [];
   const send = async (url: string, init: RequestInit) => {
     expect(init.redirect).toBe("error");
@@ -60,6 +60,8 @@ function fixture(draft = false) {
       return Response.json({ id: 50 });
     }
     if (pathname.endsWith("/pulls/2")) return Response.json(pull);
+    if (missing && pathname.endsWith("/pulls/2/comments"))
+      return Response.json([]);
     if (pathname.endsWith("/pulls/2/comments"))
       return Response.json(
         page === "1"
@@ -177,4 +179,10 @@ test("upstream errors and endless pages never leak partial results", async () =>
       Response.json(Array(100).fill(pull))
     )
   ).rejects.toThrow("page limit");
+});
+
+test("published GraphQL roots cannot silently disappear from the comment list", async () => {
+  await expect(fixture(false, true).run("comments")).rejects.toThrow(
+    "Incomplete GitHub thread"
+  );
 });

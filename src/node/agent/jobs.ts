@@ -1,3 +1,4 @@
+import { published } from "../pull/published";
 import { ProviderPaused, type Run } from "./t3";
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
@@ -73,6 +74,7 @@ type RecordData = {
   pending?: { root: number; body: string };
 };
 type Comment = {
+  pull_request_review_id?: number | null;
   id: number;
   user: { login: string };
   body: string;
@@ -138,7 +140,7 @@ function github(
     );
     return readJSON(response);
   }
-  async function list<T>(pr: number, kind: "comments" | "commits") {
+  async function list<T>(pr: number, kind: "comments" | "commits" | "reviews") {
     const items: T[] = [];
     for (let page = 1; page <= 10; page++) {
       const rows = await request<T[]>(
@@ -188,6 +190,14 @@ function github(
     );
     return { head: h.sha, branch: h.ref, count: data.commits };
   }
+  async function publishedComments(pr: number) {
+    const rows = await list<Comment>(pr, "comments");
+    if (!rows.some((r) => r.pull_request_review_id != null)) return rows;
+    return published(
+      rows,
+      await list<{ id: number; state: string }>(pr, "reviews")
+    );
+  }
   async function inspect(pr: number, roots: number[]) {
     check(
       roots.length > 0 && roots.length <= 30 && roots.every(positive),
@@ -203,7 +213,7 @@ function github(
         commits.at(-1) === info.head,
       "Incomplete or changed commit history."
     );
-    const comments = await list<Comment>(pr, "comments");
+    const comments = await publishedComments(pr);
     const threads = roots.map((root) => {
       const first = comments.find((c) => c.id === root && !c.in_reply_to_id);
       check(first, "Thread is missing from this PR.");
@@ -224,7 +234,7 @@ function github(
   return {
     pull,
     inspect,
-    comments: (pr: number) => list<Comment>(pr, "comments"),
+    comments: publishedComments,
     reply: (pr: number, root: number, body: string) =>
       request<Comment>(pr + "/comments/" + root + "/replies", body),
   };

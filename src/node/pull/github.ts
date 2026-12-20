@@ -1,3 +1,4 @@
+import { published } from "./published";
 type Send = (url: string, init: RequestInit) => Promise<Response>;
 type Args = Record<string, unknown>;
 
@@ -139,7 +140,7 @@ export async function github(
         `query($owner:String!,$name:String!,$pr:Int!,$after:String){
         repository(owner:$owner,name:$name){pullRequest(number:$pr){
           reviewThreads(first:100,after:$after){
-            nodes{id isResolved comments(first:1){nodes{id}}}
+            nodes{id isResolved comments(first:1){nodes{id state}}}
             pageInfo{hasNextPage endCursor}
           }
         }}
@@ -148,6 +149,7 @@ export async function github(
       );
       const { nodes, pageInfo } = data.repository.pullRequest.reviewThreads;
       for (const node of nodes) {
+        if (node.comments.nodes[0]?.state === "PENDING") continue;
         const id = node.comments.nodes[0]?.id;
         check(
           id &&
@@ -164,14 +166,12 @@ export async function github(
       );
       after = pageInfo.endCursor;
     }
-    const drafts = new Set(
-      reviews
-        .filter((r) => r.state === "PENDING" && positive(r.id))
-        .map((r) => r.id)
+    const rows = published(await pages(path + "/comments"), reviews);
+    const present = new Set(
+      rows.filter((c) => !c.in_reply_to_id).map((c) => c.node_id)
     );
-    const rows = (await pages(path + "/comments")).filter(
-      (c) => !drafts.has(c.pull_request_review_id)
-    );
+    for (const root of roots.keys())
+      check(present.has(root), "Incomplete GitHub thread");
     const byId = new Map(rows.map((c) => [c.id, c]));
     return rows.map((c) => {
       const root = c.in_reply_to_id ?? c.id;
