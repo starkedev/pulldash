@@ -249,7 +249,8 @@ export async function prepareChange(
 ) {
   if (
     ![head, baseline].every((s) => /^[a-f0-9]{40}$/.test(s)) ||
-    !/^[a-zA-Z0-9_][\w./-]*$/.test(branch) ||
+    !branch ||
+    branch.startsWith("-") ||
     /^(main|master)$/.test(branch)
   )
     throw new Error("Invalid change target");

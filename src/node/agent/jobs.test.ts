@@ -49,6 +49,8 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     lost: false,
     branch: "feature/test",
     archived: false,
+    defaultBranch: "main" as string | undefined,
+    baseBranch: "main" as string | undefined,
     fork: false,
     author: config.author,
     stale: false,
@@ -135,11 +137,11 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
             full_name: state.fork
               ? "someone/fork"
               : path.split("/").slice(2, 4).join("/"),
-            default_branch: "main",
+            default_branch: state.defaultBranch,
             archived: state.archived,
           },
         },
-        base: { ref: "main" },
+        base: { ref: state.baseBranch },
         commits: commits.length,
       });
     }
@@ -527,6 +529,13 @@ test("two repositories use independent checks, claims and review baselines for t
   expect((await read(config.repo, "status")).status).toBe(409);
   expect((await submit()).status).toBe(409);
   state.branch = "bugfix";
+  for (const field of ["baseBranch", "defaultBranch"] as const) {
+    for (const value of [undefined, "", "bugfix"]) {
+      state[field] = value;
+      expect((await read(loom, "preflight")).status).toBe(409);
+    }
+    state[field] = "main";
+  }
   for (const flag of ["archived", "fork"] as const) {
     state[flag] = true;
     expect((await submit({ ...group, repo: loom })).status).toBe(409);

@@ -73,14 +73,14 @@ test("isolated git fixture proves incremental ranges, rejected stale pushes, no-
     });
   const cleanups: (() => Promise<void>)[] = [];
   try {
-    git("init", "--template=", "-b", "topic");
+    git("init", "--template=", "-b", "fix+one");
     git("config", "user.name", "Test");
     git("config", "user.email", "test@example.invalid");
     await writeFile(join(dir, "file.txt"), "one\n");
     git("add", "file.txt");
     git("commit", "-m", "initial");
     git("switch", "-c", "other");
-    const head = () => git("rev-parse", "topic").trim();
+    const head = () => git("rev-parse", "fix+one").trim();
     const first = head();
     async function run(
       base: string,
@@ -107,7 +107,7 @@ test("isolated git fixture proves incremental ranges, rejected stale pushes, no-
             if (fail) throw new Error("Tests failed");
           },
         },
-        "topic",
+        "fix+one",
         head(),
         base,
         "thread"

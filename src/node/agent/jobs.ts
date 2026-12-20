@@ -167,6 +167,14 @@ function github(
         data.user.login === config.author &&
         h.repo?.full_name === config.repo &&
         h.repo.archived === false &&
+        typeof h.repo.default_branch === "string" &&
+        h.repo.default_branch.trim() &&
+        typeof data.base?.ref === "string" &&
+        data.base.ref.trim() &&
+        typeof h.ref === "string" &&
+        h.ref &&
+        !h.ref.startsWith("-") &&
+        !/^(main|master)$/.test(h.ref) &&
         h.ref.startsWith(config.prefix) &&
         h.ref !== data.base.ref &&
         h.ref !== h.repo.default_branch &&
