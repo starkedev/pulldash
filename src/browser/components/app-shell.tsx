@@ -1,6 +1,7 @@
+import { createInstallStore } from "../lib/install";
 import { useServerScope } from "../contexts/server-scope";
 import { reviewPath, reviewOwner } from "../lib/review-path";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import {
   X,
@@ -31,6 +32,32 @@ import { version } from "../../../package.json";
 // ============================================================================
 // App Shell - Tab-based Layout
 // ============================================================================
+
+const androidInstall =
+  typeof window !== "undefined" && /Android/i.test(navigator.userAgent)
+    ? createInstallStore(
+        window,
+        window.matchMedia("(display-mode: standalone)").matches
+      )
+    : null;
+
+function InstallButton({
+  store,
+}: {
+  store: ReturnType<typeof createInstallStore>;
+}) {
+  const available = useSyncExternalStore(store.subscribe, store.available);
+  if (!available) return null;
+  return (
+    <button
+      type="button"
+      className="h-7 rounded-md px-2 text-xs font-medium text-primary hover:bg-white/5"
+      onClick={store.install}
+    >
+      Install
+    </button>
+  );
+}
 
 export function AppShell() {
   const {
@@ -197,6 +224,7 @@ export function AppShell() {
               <Github className="w-4 h-4" />
             </a>
           )}
+          {androidInstall && <InstallButton store={androidInstall} />}
           <UserMenuButton />
         </div>
       </div>
