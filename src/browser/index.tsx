@@ -1,3 +1,5 @@
+import { SHORT_REVIEW_ROUTE, FULL_REVIEW_ROUTE } from "./lib/review-path";
+import { ServerScopeProvider } from "./contexts/server-scope";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Routes, Route } from "react-router-dom";
 import { AuthProvider } from "./contexts/auth";
@@ -14,21 +16,20 @@ createRoot(document.getElementById("app")!).render(
     <GitHubProvider>
       <TelemetryProvider>
         <BrowserRouter>
-          <TabProvider>
-            <CommandPaletteProvider>
-              <Routes>
-                {/* Home */}
-                <Route path="/" element={<AppShell />} />
-                {/* PR review - URL like /:owner/:repo/pull/:number */}
-                <Route
-                  path="/:owner/:repo/pull/:number"
-                  element={<AppShell />}
-                />
-              </Routes>
-              {/* Auth dialog - shown when not authenticated */}
-              <WelcomeDialog />
-            </CommandPaletteProvider>
-          </TabProvider>
+          <ServerScopeProvider>
+            <TabProvider>
+              <CommandPaletteProvider>
+                <Routes>
+                  {/* Home */}
+                  <Route path="/" element={<AppShell />} />
+                  <Route path={SHORT_REVIEW_ROUTE} element={<AppShell />} />
+                  <Route path={FULL_REVIEW_ROUTE} element={<AppShell />} />
+                </Routes>
+                {/* Auth dialog - shown when not authenticated */}
+                <WelcomeDialog />
+              </CommandPaletteProvider>
+            </TabProvider>
+          </ServerScopeProvider>
         </BrowserRouter>
       </TelemetryProvider>
     </GitHubProvider>
