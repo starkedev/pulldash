@@ -1,10 +1,4 @@
-import {
-  AgentReview,
-  AgentBar,
-  AgentBadge,
-  QueueButton,
-  useAgentQueue,
-} from "./agent-review";
+import { AgentReview, AgentBar, AgentBadge } from "./agent-review";
 import React, {
   memo,
   useCallback,
@@ -432,7 +426,6 @@ function PRReviewLayout() {
         rightContent={canWrite ? <SubmitReviewDropdown /> : undefined}
       />
 
-      <AgentBar />
       <div className="flex flex-1 overflow-hidden min-h-0">
         {/* Mobile sidebar overlay */}
         {mobileSidebarOpen && (
@@ -449,6 +442,7 @@ function PRReviewLayout() {
         />
         <DiffPanel />
       </div>
+      <AgentBar />
 
       <CommandPalette
         open={commandPaletteOpen}
@@ -2522,26 +2516,21 @@ const CommentThread = memo(function CommentThread({
   const isResolved = firstComment?.is_resolved ?? false;
   const threadId = firstComment?.pull_request_review_thread_id;
 
-  const queue = useAgentQueue(firstComment?.id);
   const [replyError, setReplyError] = useState(false);
-  const handleSubmitReply = useCallback(
-    async (enqueue = false) => {
-      if (submitting || !replyText.trim() || !replyingTo || !firstComment)
-        return;
-      setSubmitting(true);
-      setReplyError(false);
-      try {
-        const id = await replyToComment(firstComment.id, replyText.trim());
-        if (enqueue) queue?.(id);
-        setReplyText("");
-      } catch {
-        setReplyError(true);
-      } finally {
-        setSubmitting(false);
-      }
-    },
-    [submitting, replyText, replyingTo, replyToComment, firstComment, queue]
-  );
+  const handleSubmitReply = useCallback(async () => {
+    if (submitting || !replyText.trim() || !replyingTo || !firstComment) return;
+    setSubmitting(true);
+    setReplyError(false);
+    try {
+      await replyToComment(firstComment.id, replyText.trim());
+
+      setReplyText("");
+    } catch {
+      setReplyError(true);
+    } finally {
+      setSubmitting(false);
+    }
+  }, [submitting, replyText, replyingTo, replyToComment, firstComment]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -2708,12 +2697,6 @@ const CommentThread = memo(function CommentThread({
                   <span role="alert">
                     Could not confirm reply. Check GitHub before retrying.
                   </span>
-                )}
-                {queue && (
-                  <QueueButton
-                    onClick={() => handleSubmitReply(true)}
-                    disabled={!replyText.trim() || submitting}
-                  />
                 )}
                 <button
                   onClick={() => handleSubmitReply()}

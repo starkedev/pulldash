@@ -3,14 +3,14 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { type TestProfile, CheckFailed } from "./runner";
 import { Database } from "bun:sqlite";
-import { timingSafeEqual } from "node:crypto";
+import { accessVerifier } from "./access";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 
 type Config = {
   author: string;
   origin: string;
-  key: string;
+  verify: (token: string) => Promise<boolean>;
   token: string;
 };
 type Target = { repo: string; prefix: string; profile?: TestProfile };
@@ -52,6 +52,7 @@ type Job = RequestData & {
   fixRun?: Run<"Codex" | "agy">;
   reviewRun?: Run<"Claude" | "agy">;
   stage: string;
+  result?: string;
   error?: string;
   retryable?: boolean;
   tip?: string;
@@ -65,12 +66,14 @@ type RecordData = {
   reviewContext: string;
   summary?: string;
   findings?: string;
+  direct?: { privateResponse: boolean };
   pending?: { root: number; body: string };
 };
 type Comment = {
   id: number;
   user: { login: string };
   body: string;
+  pull_request_review_id?: number;
   in_reply_to_id?: number;
   original_commit_id: string;
   path: string;
@@ -87,7 +90,7 @@ function sha(value: unknown) {
   return typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
 }
 function rootsOf(replies: Reply[]) {
-  return [...new Set(replies.map((r) => r.root))];
+  return [...new Set(replies.map((r) => r.root).filter(positive))];
 }
 
 async function readJSON(response: Response) {
@@ -115,9 +118,16 @@ function github(
   config: Config & Target,
   send: (url: string, init: RequestInit) => Promise<Response>
 ) {
-  async function request<T>(path: string, body?: string): Promise<T> {
+  async function request<T>(
+    path: string,
+    body?: string,
+    issues = false
+  ): Promise<T> {
     const response = await send(
-      "https://api.github.com/repos/" + config.repo + "/pulls/" + path,
+      "https://api.github.com/repos/" +
+        config.repo +
+        (issues ? "/issues/" : "/pulls/") +
+        path,
       {
         method: body ? "POST" : "GET",
         redirect: "error",
@@ -133,11 +143,17 @@ function github(
     );
     return readJSON(response);
   }
-  async function list<T>(pr: number, kind: "comments" | "commits") {
+  async function list<T>(
+    pr: number,
+    kind: "comments" | "commits" | "reviews",
+    issues = false
+  ) {
     const items: T[] = [];
     for (let page = 1; page <= 10; page++) {
       const rows = await request<T[]>(
-        pr + "/" + kind + "?per_page=100&page=" + page
+        pr + "/" + kind + "?per_page=100&page=" + page,
+        undefined,
+        issues
       );
       check(Array.isArray(rows), "Invalid GitHub page.");
       items.push(...rows);
@@ -218,6 +234,49 @@ function github(
   }
   return {
     pull,
+    async inbox(pr: number) {
+      const info = await pull(pr);
+      const [inline, general, reviews] = await Promise.all([
+        list<Comment>(pr, "comments"),
+        list<Comment>(pr, "comments", true),
+        list<{ id: number; body: string | null; state: string }>(pr, "reviews"),
+      ]);
+      const automated =
+        /^\*\*(Claude|Codex|agy) · (Review|Fix)\*\*|<!-- pulldash /i;
+      const excluded = new Set(
+        reviews
+          .filter((r) => r.state === "PENDING" || automated.test(r.body ?? ""))
+          .map((r) => r.id)
+      );
+      const mine = (c: Comment) =>
+        c.user?.login === config.author &&
+        positive(c.id) &&
+        !automated.test(c.body);
+      // Issue comments and review comments have independent GitHub ID spaces.
+      const items = [
+        ...general
+          .filter(mine)
+          .map((c) => ({ root: 0, reply: -c.id, body: c.body })),
+        ...inline
+          .filter(
+            (c) => mine(c) && !excluded.has(c.pull_request_review_id ?? 0)
+          )
+          .map((c) => {
+            const root = c.in_reply_to_id ?? c.id;
+            const first = inline.find((t) => t.id === root);
+            check(first, "Missing parent comment.");
+            return {
+              root,
+              reply: c.id,
+              body: c.body,
+              path: first.path,
+              hunk: first.diff_hunk,
+              finding: c.in_reply_to_id ? first.body : undefined,
+            };
+          }),
+      ];
+      return { ...info, items };
+    },
     inspect,
     comments: (pr: number) => list<Comment>(pr, "comments"),
     reply: (pr: number, root: number, body: string) =>
@@ -257,13 +316,29 @@ function history(db: Database, repo: string) {
   }
   const insert = db.transaction((record: RecordData) => {
     const j = record.job;
+    check(
+      !db.query("SELECT 1 FROM jobs WHERE id=?").get(j.id),
+      "Duplicate request."
+    );
     save(record);
     for (const r of j.replies)
       db.run("INSERT INTO claims VALUES(?,?,?)", [repo, r.reply, j.id]);
   });
   return {
     save,
+    fail: db.transaction((record: RecordData) => {
+      save(record);
+      // A failed preparation cannot have pushed. A fresh submission may reclaim its inputs.
+      if (record.direct && !record.job.tip)
+        db.run("DELETE FROM claims WHERE repo=? AND job=?", [
+          repo,
+          record.job.id,
+        ]);
+    }),
     insert,
+    byId: (pr: number, id: string) => records("pr=? AND id=?", pr, id)[0],
+    unsent: (id: number) =>
+      !db.query("SELECT 1 FROM claims WHERE repo=? AND reply=?").get(repo, id),
     active: () => records("state='running'"),
     recent: (pr: number, summary = false) => {
       // Keep patches and private thread context out of polling responses.
@@ -351,6 +426,7 @@ export function createWorker(
       );
     }
     async function publish(role: Role, run: Run<Provider>, text: string) {
+      if (record.direct?.privateResponse) return;
       const { provider } = run;
       check(
         text.trim() && text.length < 60000,
@@ -466,6 +542,10 @@ export function createWorker(
         check(j.reviewRun, "Missing review attribution.");
         await publish("review", j.reviewRun, record.findings);
       }
+      if (record.direct?.privateResponse || !rootsOf(j.replies).length)
+        j.result = [record.summary, record.findings]
+          .filter(Boolean)
+          .join("\n\n");
       j.status = "done";
       checkpoint("Complete");
     } catch (error) {
@@ -485,7 +565,7 @@ export function createWorker(
           : "Stopped during " +
             j.stage +
             ". Inspect the PR and worker configuration.";
-      store.save(record);
+      store.fail(record);
     }
   }
   function launch(record: RecordData, resuming = false) {
@@ -514,15 +594,10 @@ export function createWorker(
       (c.req.method === "GET"
         ? URL.parse(c.req.header("Referer") ?? "")?.origin
         : null);
-    const supplied = Buffer.from(c.req.header("X-Pulldash-Key") ?? "");
-    const expected = Buffer.from(config.key);
-    if (
-      origin !== config.origin ||
-      supplied.length !== expected.length ||
-      !timingSafeEqual(supplied, expected)
-    )
+    const token = c.req.header("Cf-Access-Jwt-Assertion");
+    if (origin !== config.origin || !token || !(await config.verify(token)))
       return c.json(
-        { error: "Unlock the agent worker on its configured origin." },
+        { error: "Sign in with your Cloudflare Access account." },
         403
       );
     return next();
@@ -532,6 +607,138 @@ export function createWorker(
     check(positive(pr), "Invalid PR.");
     const { store } = repository(c.req.query("repo"));
     return c.json({ jobs: store.recent(pr, c.req.query("summary") === "1") });
+  });
+  function resumeJob(
+    store: ReturnType<typeof history>,
+    prior: RecordData,
+    pr: number,
+    pauseId?: string
+  ) {
+    // Ordinary submission retries must never wake a paused provider.
+    const paused = prior.job.status === "paused";
+    if (pauseId !== undefined) {
+      check(
+        paused && pauseId === prior.job.pauseId,
+        "This pause has already been handled."
+      );
+    }
+    if (
+      (paused && pauseId) ||
+      (prior.job.status === "failed" && prior.job.retryable)
+    ) {
+      check(
+        store.recent(pr, true)[0]?.id === prior.job.id,
+        "A newer group superseded this attempt."
+      );
+      const retryCodex = paused && !prior.job.tip;
+      prior.job.status = "running";
+      if (paused)
+        prior.job.stage = retryCodex ? "Preparing fix" : "Reviewing changes";
+      delete prior.job.pauseId;
+      delete prior.job.retryable;
+      delete prior.job.error;
+      store.save(prior);
+      launch(prior, !retryCodex);
+    }
+  }
+  app.post("/resume", bodyLimit({ maxSize: 2048 }), async (c) => {
+    check(
+      c.req.header("Content-Type")?.split(";")[0] === "application/json",
+      "Expected JSON."
+    );
+    const input = await c.req.json().catch(() => null);
+    check(
+      input && positive(input.pr) && typeof input.id === "string",
+      "Invalid request."
+    );
+    const { store } = repository(input.repo);
+    const prior = store.byId(input.pr, input.id);
+    check(prior, "Unknown job.");
+    resumeJob(store, prior, input.pr, input.pauseId);
+    return c.json(prior.job);
+  });
+  app.get("/inbox", async (c) => {
+    const pr = Number(c.req.query("pr"));
+    check(positive(pr), "Invalid PR.");
+    const { gh, store } = repository(c.req.query("repo"));
+    const { items, head } = await gh.inbox(pr);
+    return c.json({
+      head,
+      ids: items.map((i) => i.reply).filter(store.unsent),
+    });
+  });
+  app.post("/send", bodyLimit({ maxSize: 32768 }), async (c) => {
+    check(
+      c.req.header("Content-Type")?.split(";")[0] === "application/json",
+      "Expected JSON."
+    );
+    const input = await c.req.json().catch(() => null);
+    check(
+      input &&
+        positive(input.pr) &&
+        typeof input.id === "string" &&
+        /^[a-f0-9-]{36}$/.test(input.id),
+      "Invalid request."
+    );
+    const { repo, pr, id, message, ids } = input;
+    const { store, gh } = repository(repo);
+    const prior = store.byId(pr, id);
+    if (prior) return c.json(prior.job);
+    check(
+      typeof message === "string" &&
+        message.length <= 8000 &&
+        Array.isArray(ids) &&
+        ids.length <= 1000,
+      "Invalid instructions."
+    );
+    const { items, head, branch } = await gh.inbox(pr);
+    const acknowledged = store.byId(pr, id);
+    if (acknowledged) return c.json(acknowledged.job);
+    const selected = items.filter((i) => store.unsent(i.reply));
+    check(
+      head === input.head &&
+        JSON.stringify(selected.map((i) => i.reply)) === JSON.stringify(ids),
+      "PR changed. Check the updated comments and send again."
+    );
+    check(selected.length || message.trim(), "Nothing to send.");
+    const context = JSON.stringify({
+      instructions: message,
+      comments: selected.map((i) => ({ ...i, selected: true })),
+    });
+    check(context.length <= 60000, "Comments are too large for one request.");
+    const job: Job = {
+      repo,
+      pr,
+      id,
+      head,
+      baseline: store.baseline(pr) ?? head,
+      replies: selected.map(({ root, reply }) => ({ root, reply })),
+      status: "running",
+      stage: "Preparing fix",
+      comments: [],
+    };
+    const record = {
+      job,
+      branch,
+      context,
+      direct: { privateResponse: !!message.trim() },
+      reviewContext: JSON.stringify({
+        instructions: message,
+        comments: selected.map((i) => ({
+          request: i.body,
+          path: "path" in i ? i.path : undefined,
+        })),
+      }),
+    };
+    try {
+      store.insert(record);
+    } catch {
+      const existing = store.byId(pr, id);
+      if (existing) return c.json(existing.job);
+      throw new Problem("PR busy or comments already sent. Refresh status.");
+    }
+    launch(record);
+    return c.json(job, 202);
   });
   app.get("/preflight", async (c) => {
     const pr = Number(c.req.query("pr"));
@@ -578,34 +785,7 @@ export function createWorker(
       const data = { repo, pr, head, baseline, replies };
       const prior = store.previous(data);
       if (prior) {
-        // Ordinary submission retries must never wake a paused provider.
-        const paused = prior.job.status === "paused";
-        if (input.pauseId !== undefined) {
-          check(
-            paused && input.pauseId === prior.job.pauseId,
-            "This pause has already been handled."
-          );
-        }
-        if (
-          (paused && input.pauseId) ||
-          (prior.job.status === "failed" && prior.job.retryable)
-        ) {
-          check(
-            store.recent(pr, true)[0]?.id === prior.job.id,
-            "A newer group superseded this attempt."
-          );
-          const retryCodex = paused && !prior.job.tip;
-          prior.job.status = "running";
-          if (paused)
-            prior.job.stage = retryCodex
-              ? "Preparing fix"
-              : "Reviewing changes";
-          delete prior.job.pauseId;
-          delete prior.job.retryable;
-          delete prior.job.error;
-          store.save(prior);
-          launch(prior, !retryCodex);
-        }
+        resumeJob(store, prior, pr, input.pauseId);
         return c.json(prior.job);
       }
       check(input.pauseId === undefined, "Unknown paused group.");
@@ -740,12 +920,17 @@ export function agentRoutes(env: NodeJS.ProcessEnv = process.env) {
     targets,
     author: setting("AUTHOR"),
     origin: setting("ORIGIN"),
-    key: setting("KEY"),
+    verify: accessVerifier(
+      setting("ISSUER"),
+      setting("AUDIENCE"),
+      setting("EMAILS")
+        .split(",")
+        .map((email) => email.trim())
+    ),
     token: setting("GITHUB_TOKEN"),
   };
   check(
-    config.key.length >= 32 &&
-      config.origin.startsWith("https://") &&
+    config.origin.startsWith("https://") &&
       new URL(config.origin).origin === config.origin,
     "Invalid agent settings."
   );

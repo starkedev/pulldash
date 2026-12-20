@@ -7,12 +7,12 @@ const config = {
   repo: "owner/project",
   author: "owner",
   origin: "https://pull.example.org",
-  key: "fixture",
+  verify: async (token: string) => token === "fixture",
   token: "fixture",
   prefix: "feature/",
 };
 const headers = {
-  "X-Pulldash-Key": config.key,
+  "Cf-Access-Jwt-Assertion": "fixture",
   Origin: config.origin,
   "Content-Type": "application/json",
 };
@@ -54,6 +54,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     fork: false,
     author: config.author,
     stale: false,
+    preparationFails: false,
     paused: "",
     pushes: 0,
     oldHeadReads: 0,
@@ -81,6 +82,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     ) {
       selected.push([_repo, profile]);
       prepared.push(context);
+      if (state.preparationFails) throw Error("preparation failed");
       if (state.paused === "Codex") throw new ProviderPaused("Codex");
       if (state.stale) state.head = next;
       return {
@@ -96,11 +98,12 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
       };
     },
     async review(context: string, patch: string) {
-      expect(JSON.parse(context)[0]).toEqual({
-        path: "a",
-        finding: "finding",
-        requests: ["please fix"],
-      });
+      if (Array.isArray(JSON.parse(context)))
+        expect(JSON.parse(context)[0]).toEqual({
+          path: "a",
+          finding: "finding",
+          requests: ["please fix"],
+        });
       reviewed.push(patch);
       if (state.paused === "Claude") throw new ProviderPaused("Claude");
       if (state.paused === "agy") throw new ProviderPaused("agy");
@@ -147,13 +150,31 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     }
     if (path.endsWith("/commits"))
       return Response.json(commits.map((sha) => ({ sha })));
+    if (path.endsWith("/reviews"))
+      return Response.json([
+        { id: 88, body: "**Claude · Review** of abcd" },
+        { id: 89, state: "PENDING" },
+      ]);
+    if (path.includes("/issues/"))
+      return Response.json([
+        { id: 2, user: { login: "owner" }, body: "screenshots" },
+        { id: 7, user: { login: "someone" }, body: "ignore me" },
+      ]);
     if (path.endsWith("/comments"))
       return Response.json([
+        {
+          id: 99,
+          user: { login: "owner" },
+          pull_request_review_id: 89,
+          body: "draft",
+        },
         ...[1, 3].map((id) => ({
           id,
           original_commit_id: initial,
           path: "a",
           body: "finding",
+          user: { login: "owner" },
+          pull_request_review_id: 88,
           diff_hunk: "context",
         })),
         ...[2, 4, 6, 8].map((id) => ({
@@ -203,7 +224,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
           "/api/agent/status" + query + (summary ? "&summary=1" : ""),
           {
             headers: {
-              "X-Pulldash-Key": config.key,
+              "Cf-Access-Jwt-Assertion": "fixture",
               Referer: config.origin + "/project/1",
             },
           }
@@ -230,7 +251,7 @@ test("only authenticated same-origin submissions with verified threads and head 
   ).toBe(404);
   for (const change of [
     { Origin: "https://other.invalid" },
-    { "X-Pulldash-Key": "wrong" },
+    { "Cf-Access-Jwt-Assertion": "wrong" },
   ])
     expect(
       (
@@ -343,7 +364,7 @@ test("resuming a failed publication requires the same authorized group", async (
     (
       await worker.app.request("/jobs", {
         method: "POST",
-        headers: { ...headers, "X-Pulldash-Key": "wrong" },
+        headers: { ...headers, "Cf-Access-Jwt-Assertion": "wrong" },
         body: JSON.stringify(group),
       })
     ).status
@@ -577,4 +598,88 @@ test("two repositories use independent checks, claims and review baselines for t
     tip: next,
   });
   expect((await (await read(loom, "status")).json()).jobs[0].tip).toBe(fix);
+});
+test("send claims only human comments once, including overlapping GitHub IDs and standalone instructions", async () => {
+  const { worker, prepared, posted } = fixture();
+  const inbox = async () =>
+    await (await worker.app.request("/inbox" + query, { headers })).json();
+  const send = (payload: unknown) =>
+    worker.app.request("/send", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+  const first = {
+    repo: config.repo,
+    pr: 1,
+    id: crypto.randomUUID(),
+    ...(await inbox()),
+    message: "also check this",
+  };
+  expect(first.ids).toEqual([-2, 2, 4, 6, 8]);
+  expect((await send({ ...first, ids: [2] })).status).toBe(409);
+  expect((await send(first)).status).toBe(202);
+  await worker.settle();
+  expect((await send(first)).status).toBe(200);
+  expect(prepared).toHaveLength(1);
+  expect(prepared[0]).toContain("screenshots");
+  expect(prepared[0]).toContain("also check this");
+  expect(prepared[0]).not.toContain("ignore me");
+  expect(posted.length).toBe(0);
+  const next = { ...first, ...(await inbox()), id: crypto.randomUUID() };
+  expect(next.ids).toEqual([]);
+  expect((await send({ ...next, message: " " })).status).toBe(409);
+  expect((await send(next)).status).toBe(202);
+  await worker.settle();
+  expect(prepared).toHaveLength(2);
+  expect(posted.length).toBe(0);
+});
+test("comment-only sends retain the selection after a failed branch check", async () => {
+  const { worker, state, prepared } = fixture();
+  const data = {
+    repo: config.repo,
+    pr: 1,
+    id: crypto.randomUUID(),
+    head: initial,
+    ids: [-2, 2, 4, 6, 8],
+    message: "",
+  };
+  const send = () =>
+    worker.app.request("/send", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(data),
+    });
+  state.branch = "main";
+  expect((await send()).status).toBe(409);
+  state.branch = "feature/test";
+  expect((await send()).status).toBe(202);
+  await worker.settle();
+  expect(prepared).toHaveLength(1);
+});
+
+test("preparation failure releases inputs but replay of the same receipt cannot launch work", async () => {
+  const { worker, state, prepared } = fixture();
+  state.preparationFails = true;
+  const data = {
+    repo: config.repo,
+    pr: 1,
+    id: crypto.randomUUID(),
+    head: initial,
+    ids: [-2, 2, 4, 6, 8],
+    message: "private",
+  };
+  const send = () =>
+    worker.app.request("/send", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(data),
+    });
+  expect((await send()).status).toBe(202);
+  await worker.settle();
+  expect(await (await send()).json()).toMatchObject({ status: "failed" });
+  expect(prepared).toHaveLength(1);
+  expect(
+    await (await worker.app.request("/inbox" + query, { headers })).json()
+  ).toMatchObject({ ids: data.ids });
 });

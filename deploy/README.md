@@ -85,10 +85,12 @@ Set these values in the private service environment. Use one worker process and 
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `PULLDASH_AGENT_REPOS_FILE`    | Absolute path to a private JSON file of trusted repository checks. Use this setting alone to select repositories.                                 |
 | `PULLDASH_AGENT_REPO`          | Single-repository mode only. Exact GitHub name, e.g. `owner/project`                                                                              |
-| `PULLDASH_AGENT_AUTHOR`        | Exact GitHub login of the PR author, queued reply author and token owner                                                                          |
+| `PULLDASH_AGENT_AUTHOR`        | Exact GitHub login of the PR author, comment author and token owner                                                                               |
 | `PULLDASH_AGENT_BRANCH_PREFIX` | Single-repository mode only. Trusted feature branch namespace ending in a slash, e.g. `task/`                                                     |
 | `PULLDASH_AGENT_ORIGIN`        | Exact HTTPS origin without trailing slash, e.g. `https://pull.example.org`                                                                        |
-| `PULLDASH_AGENT_KEY`           | Independent random operator secret of at least 32 characters. Enter it in Pulldash to unlock the worker.                                          |
+| `PULLDASH_AGENT_ISSUER`        | Cloudflare Access team URL, e.g. `https://team.cloudflareaccess.com`                                                                              |
+| `PULLDASH_AGENT_AUDIENCE`      | Application Audience (AUD) tag for this site                                                                                                      |
+| `PULLDASH_AGENT_EMAILS`        | Comma-separated exact email addresses for the operator                                                                                            |
 | `PULLDASH_AGENT_GITHUB_TOKEN`  | Fine-grained token limited to the configured repositories with Contents and Pull requests read/write permissions                                  |
 | `PULLDASH_AGENT_DB`            | Absolute SQLite path in a private, persistent directory outside the web root. The database contains review text, patches and publication history. |
 
@@ -105,9 +107,9 @@ The repository file can contain any nonempty subset of `starkedev/stayble`, `sta
 
 Keep the file outside the checkout and web root, writable only by the operator. Invalid or missing entries, unknown repository names and simultaneous selection of both configuration modes stop startup. In file mode, all feature branch prefixes are eligible, subject to the same author and repository checks. A failed test command or missing test image stops the fix before push.
 
-Keep the public site behind access control. Preserve the browser's Origin and Referer headers. Restart the Bun service after configuration. Only the configured origin can unlock the worker. Archived repositories, cross-repository PRs and default or base branches are excluded.
+Protect the entire site with Cloudflare Access. Forward Cf-Access-Jwt-Assertion, Origin and Referer to the worker. The worker verifies the signed assertion against the configured issuer, audience and operator email. Remove the old operator key setting and restart the service. Archived repositories, cross-repository PRs and default or base branches are excluded.
 
-Queue up to 30 replies in one PR. Queuing publishes the replies to GitHub. Submit the group once you have checked the starting commit. The worker records the reviewed commit after publishing the review. Further groups use that commit. Rewritten history, incomplete commit lists and oversized inputs stop the run.
+At the bottom of an open PR, **Send to T3** submits all unsent published conversation and inline comments from the configured author, plus optional instructions. You can also send instructions alone. Draft GitHub comments are excluded. Automated reviews must retain the **Claude · Review**, **Codex · Review** or **agy · Review** heading or the worker publication marker so they can be distinguished from comments posted by the same account. When instructions are included, both summaries stay in Pull to avoid quoting private text on GitHub. Comment-only runs can reply to inline threads. The first request starts at the current head. Later requests use the last reviewed commit. Keep the database to preserve submission receipts.
 
 When T3 confirms a Codex or Claude usage limit, agy automatically takes over that step. Each review uses a fresh thread, even when agy also made the fix. Other provider failures or an unavailable fallback pause the group. Check sign-in and usage limits in T3. Resume the latest group in Pulldash. Before a fix, the worker checks the branch and retries the fix. After a push, it resumes the review on the saved patch. It never switches to a paid API. A newer group supersedes an older pause.
 

@@ -1,4 +1,4 @@
-import { AgentBadge, QueueButton, useAgentQueue } from "./agent-review";
+import { AgentBadge } from "./agent-review";
 import React, {
   useState,
   useEffect,
@@ -2669,7 +2669,6 @@ function ReviewThreadBox({
     };
   }, [parsedDiff, firstComment]);
 
-  const queue = useAgentQueue(firstComment?.databaseId);
   const [replyError, setReplyError] = useState(false);
   // Early return after all hooks
   if (comments.length === 0 || !firstComment) return null;
@@ -2698,17 +2697,13 @@ function ReviewThreadBox({
     );
   }
 
-  const handleSubmitReply = async (enqueue = false) => {
+  const handleSubmitReply = async () => {
     if (!onReply || submitting || !replyText.trim()) return;
     setSubmitting(true);
     try {
       setReplyError(false);
-      const id = await onReply(
-        thread.id,
-        firstComment.databaseId,
-        replyText.trim()
-      );
-      if (enqueue) queue?.(id);
+      await onReply(thread.id, firstComment.databaseId, replyText.trim());
+
       setReplyText("");
       setShowReplyBox(false);
     } catch {
@@ -2941,12 +2936,6 @@ function ReviewThreadBox({
                     <span role="alert">
                       Could not confirm reply. Check GitHub before retrying.
                     </span>
-                  )}
-                  {queue && (
-                    <QueueButton
-                      onClick={() => handleSubmitReply(true)}
-                      disabled={!replyText.trim() || submitting}
-                    />
                   )}
                   <button
                     onClick={() => handleSubmitReply()}
