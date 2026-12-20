@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { type TestProfile, CheckFailed } from "./runner";
 import { Database } from "bun:sqlite";
-import { timingSafeEqual } from "node:crypto";
+import { sharedQueue } from "../pull/queue";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 
@@ -51,6 +52,10 @@ type Job = RequestData & {
   pauseId?: string;
   fixRun?: Run<"Codex" | "agy">;
   reviewRun?: Run<"Claude" | "agy">;
+  acceptedAt?: string;
+  startedAt?: string;
+  confirmedPush?: string;
+  completedAt?: string;
   stage: string;
   error?: string;
   retryable?: boolean;
@@ -265,14 +270,14 @@ function history(db: Database, repo: string) {
     save,
     insert,
     active: () => records("state='running'"),
-    recent: (pr: number, summary = false) => {
+    recent: (pr: number, summary = false, all = false) => {
       // Keep patches and private thread context out of polling responses.
       const projection = summary
         ? "json_remove(json_extract(data, '$.job'), '$.patch')"
         : "json_extract(data, '$.job')";
       return db
         .query<{ job: string }, [string, number]>(
-          `SELECT ${projection} AS job FROM jobs WHERE repo=? AND pr=? ORDER BY rowid DESC LIMIT 20`
+          `SELECT ${projection} AS job FROM jobs WHERE repo=? AND pr=? ORDER BY rowid DESC LIMIT ${all ? -1 : 20}`
         )
         .all(repo, pr)
         .map((row) => JSON.parse(row.job) as Job);
@@ -309,6 +314,7 @@ export function createWorker(
   send: (url: string, init: RequestInit) => Promise<Response> = fetch,
   wait: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms)
 ) {
+  const queue = sharedQueue(db, config.author);
   const targets = "targets" in config ? config.targets : [config];
   const repositories = new Map(
     targets.map((target) => [
@@ -398,6 +404,8 @@ export function createWorker(
     }
     try {
       if (!resuming) {
+        j.startedAt ??= new Date().toISOString();
+        store.save(record);
         await verify(j.head);
         const result = await runner.prepare(
           j.repo,
@@ -435,6 +443,10 @@ export function createWorker(
         "Interrupted before push. Inspect and start a new group."
       );
       await verify(j.tip, !resuming && j.tip !== j.head);
+      if (j.tip !== j.head) {
+        j.confirmedPush = j.tip;
+        store.save(record);
+      }
       const link =
         j.tip !== j.head
           ? "Fixed in [" +
@@ -466,6 +478,7 @@ export function createWorker(
         check(j.reviewRun, "Missing review attribution.");
         await publish("review", j.reviewRun, record.findings);
       }
+      j.completedAt = new Date().toISOString();
       j.status = "done";
       checkpoint("Complete");
     } catch (error) {
@@ -531,7 +544,11 @@ export function createWorker(
     const pr = Number(c.req.query("pr"));
     check(positive(pr), "Invalid PR.");
     const { store } = repository(c.req.query("repo"));
-    return c.json({ jobs: store.recent(pr, c.req.query("summary") === "1") });
+    const { revision, replies } = queue.read(c.req.query("repo")!, pr);
+    return c.json({
+      jobs: store.recent(pr, c.req.query("summary") === "1"),
+      queue: { revision, replies },
+    });
   });
   app.get("/preflight", async (c) => {
     const pr = Number(c.req.query("pr"));
@@ -558,120 +575,319 @@ export function createWorker(
         .json<RequestData & { pauseId?: string }>()
         .catch(() => null);
       check(input, "Missing group.");
-      const { pr, repo, head, baseline } = input;
-      check(positive(pr), "Invalid PR.");
-      const { store, gh } = repository(repo);
-      check(
-        sha(head) &&
-          sha(baseline) &&
-          Array.isArray(input.replies) &&
-          input.replies.length > 0 &&
-          input.replies.length <= 30,
-        "Invalid group."
-      );
-      const replies = input.replies
-        .map((r) => {
-          check(positive(r?.root) && positive(r?.reply), "Invalid reply.");
-          return { root: r.root, reply: r.reply };
-        })
-        .sort((a, b) => a.reply - b.reply);
-      const data = { repo, pr, head, baseline, replies };
-      const prior = store.previous(data);
-      if (prior) {
-        // Ordinary submission retries must never wake a paused provider.
-        const paused = prior.job.status === "paused";
-        if (input.pauseId !== undefined) {
-          check(
-            paused && input.pauseId === prior.job.pauseId,
-            "This pause has already been handled."
-          );
-        }
-        if (
-          (paused && input.pauseId) ||
-          (prior.job.status === "failed" && prior.job.retryable)
-        ) {
-          check(
-            store.recent(pr, true)[0]?.id === prior.job.id,
-            "A newer group superseded this attempt."
-          );
-          const retryCodex = paused && !prior.job.tip;
-          prior.job.status = "running";
-          if (paused)
-            prior.job.stage = retryCodex
-              ? "Preparing fix"
-              : "Reviewing changes";
-          delete prior.job.pauseId;
-          delete prior.job.retryable;
-          delete prior.job.error;
-          store.save(prior);
-          launch(prior, !retryCodex);
-        }
-        return c.json(prior.job);
-      }
-      check(input.pauseId === undefined, "Unknown paused group.");
-      const info = await gh.inspect(pr, rootsOf(replies));
-      check(
-        head === info.head &&
-          info.commits.includes(baseline) &&
-          baseline === (store.baseline(pr) ?? baseline),
-        "Head or baseline changed. Reload the review."
-      );
-      for (const r of replies) {
-        const reply = info.threads
-          .find((t) => t.first.id === r.root)
-          ?.replies.find((c) => c.id === r.reply);
-        check(
-          reply?.user.login === config.author,
-          "Reply author or thread does not match."
-        );
-      }
-      const context = JSON.stringify(
-        info.threads.map(({ first, replies: thread }) => ({
-          root: first.id,
-          path: first.path,
-          hunk: first.diff_hunk,
-          finding: first.body,
-          replies: thread.map((c) => ({
-            author: c.user.login,
-            body: c.body,
-            selected: replies.some((r) => r.reply === c.id),
-          })),
-        }))
-      );
-      check(context.length <= 100000, "Selected threads too large.");
-      const job: Job = {
-        ...data,
-        id: crypto.randomUUID(),
-        stage: "Preparing fix",
-        status: "running",
-        comments: [],
-      };
-      // Only the incremental patch supplies code to the reviewer, never the old hunk.
-      const reviewContext = JSON.stringify(
-        info.threads.map(({ first, replies: thread }) => ({
-          path: first.path,
-          finding: first.body,
-          requests: thread
-            .filter((c) => replies.some((r) => r.reply === c.id))
-            .map((c) => c.body),
-        }))
-      );
-      const record = { job, branch: info.branch, context, reviewContext };
-      const concurrent = store.previous(data);
-      if (concurrent) return c.json(concurrent.job);
-      try {
-        store.insert(record);
-      } catch {
-        throw new Problem(
-          "PR busy or reply already submitted. Refresh status."
-        );
-      }
-      launch(record);
-      return c.json(job, 202);
+      const result = await submit(input);
+      return c.json(result.job, result.created ? 202 : 200);
     }
   );
+  async function submit(
+    input: RequestData & { pauseId?: string; revision?: number },
+    guard?: { principal: string; preview: string }
+  ) {
+    const { pr, repo, head, baseline } = input;
+    check(positive(pr), "Invalid PR.");
+    const { store, gh } = repository(repo);
+    check(
+      sha(head) &&
+        sha(baseline) &&
+        Array.isArray(input.replies) &&
+        input.replies.length > 0 &&
+        input.replies.length <= 30,
+      "Invalid group."
+    );
+    const replies = input.replies
+      .map((r) => {
+        check(positive(r?.root) && positive(r?.reply), "Invalid reply.");
+        return { root: r.root, reply: r.reply };
+      })
+      .sort((a, b) => a.reply - b.reply);
+    const data = { repo, pr, head, baseline, replies };
+    const prior = store.previous(data);
+    if (prior) {
+      check(!guard, "Already submitted.");
+      // Ordinary submission retries must never wake a paused provider.
+      const paused = prior.job.status === "paused";
+      if (input.pauseId !== undefined) {
+        check(
+          paused && input.pauseId === prior.job.pauseId,
+          "This pause has already been handled."
+        );
+      }
+      if (
+        (paused && input.pauseId) ||
+        (prior.job.status === "failed" && prior.job.retryable)
+      ) {
+        check(
+          store.recent(pr, true)[0]?.id === prior.job.id,
+          "A newer group superseded this attempt."
+        );
+        const retryCodex = paused && !prior.job.tip;
+        prior.job.status = "running";
+        if (paused)
+          prior.job.stage = retryCodex ? "Preparing fix" : "Reviewing changes";
+        delete prior.job.pauseId;
+        delete prior.job.retryable;
+        delete prior.job.error;
+        store.save(prior);
+        launch(prior, !retryCodex);
+      }
+      return { job: prior.job, created: false };
+    }
+    check(input.pauseId === undefined, "Unknown paused group.");
+    const info = await gh.inspect(pr, rootsOf(replies));
+    check(
+      head === info.head &&
+        info.commits.includes(baseline) &&
+        baseline === (store.baseline(pr) ?? baseline),
+      "Head or baseline changed. Reload the review."
+    );
+    for (const r of replies) {
+      const reply = info.threads
+        .find((t) => t.first.id === r.root)
+        ?.replies.find((c) => c.id === r.reply);
+      check(
+        reply?.user.login === config.author,
+        "Reply author or thread does not match."
+      );
+    }
+    const context = JSON.stringify(
+      info.threads.map(({ first, replies: thread }) => ({
+        root: first.id,
+        path: first.path,
+        hunk: first.diff_hunk,
+        finding: first.body,
+        replies: thread.map((c) => ({
+          author: c.user.login,
+          body: c.body,
+          selected: replies.some((r) => r.reply === c.id),
+        })),
+      }))
+    );
+    check(context.length <= 100000, "Selected threads too large.");
+    const job: Job = {
+      ...data,
+      id: crypto.randomUUID(),
+      acceptedAt: new Date().toISOString(),
+      stage: "Preparing fix",
+      status: "running",
+      comments: [],
+    };
+    // Only the incremental patch supplies code to the reviewer, never the old hunk.
+    const reviewContext = JSON.stringify(
+      info.threads.map(({ first, replies: thread }) => ({
+        path: first.path,
+        finding: first.body,
+        requests: thread
+          .filter((c) => replies.some((r) => r.reply === c.id))
+          .map((c) => c.body),
+      }))
+    );
+    const record = { job, branch: info.branch, context, reviewContext };
+    const concurrent = store.previous(data);
+    if (concurrent) return { job: concurrent.job, created: false };
+    if (guard)
+      check(
+        signature(data, info.threads, guard.principal) === guard.preview,
+        "Preview changed. Run dry-run again."
+      );
+    if (input.revision !== undefined)
+      check(
+        input.revision === queue.read(repo, pr).revision,
+        "Queue changed. Reload."
+      );
+    try {
+      db.transaction(() => {
+        store.insert(record);
+        for (const r of replies) queue.mark(repo, pr, r, "submitted");
+      })();
+    } catch {
+      throw new Problem("PR busy or reply already submitted. Refresh status.");
+    }
+    launch(record);
+    return { job, created: true };
+  }
+  function signature(data: RequestData, threads: unknown, principal: string) {
+    const revision = queue.read(data.repo, data.pr).revision;
+    return (
+      data.baseline +
+      "." +
+      createHmac("sha256", config.key)
+        .update(JSON.stringify([principal, revision, data, threads]))
+        .digest("hex")
+    );
+  }
+  function selection(repo: string, pr: number) {
+    const { revision, replies } = queue.read(repo, pr);
+    return { revision, replies: replies.sort((a, b) => a.reply - b.reply) };
+  }
+  async function preview(
+    repo: string,
+    pr: number,
+    principal: string,
+    base?: string
+  ) {
+    const { gh, store } = repository(repo);
+    const { replies, revision } = selection(repo, pr);
+    const info = await gh.inspect(pr, rootsOf(replies));
+    const baseline =
+      store.baseline(pr) ?? base ?? info.suggested ?? info.commits[0];
+    check(
+      info.commits.includes(baseline) &&
+        queue.read(repo, pr).revision === revision,
+      "Invalid baseline or changed queue."
+    );
+    const data = { repo, pr, head: info.head, baseline, replies };
+    const selected = replies.map((r) => {
+      const thread = info.threads.find((t) => t.first.id === r.root);
+      const comment = thread?.replies.find((c) => c.id === r.reply);
+      check(comment?.user.login === config.author, "Reply missing or changed.");
+      return { ...r, body: comment.body, path: thread?.first.path };
+    });
+    return {
+      ...data,
+      replies: selected,
+      preview: signature(data, info.threads, principal),
+    };
+  }
+  async function change(
+    repo: string,
+    pr: number,
+    reply: number,
+    remove: boolean,
+    head?: string,
+    revision?: number
+  ) {
+    check(positive(pr) && positive(reply), "Invalid reply.");
+    const { gh } = repository(repo);
+    const initial = queue.read(repo, pr);
+    let item = initial.replies.find((r) => r.reply === reply);
+    if (!remove) {
+      const comment = (await gh.comments(pr)).find((c) => c.id === reply);
+      check(
+        comment?.user.login === config.author &&
+          positive(comment.in_reply_to_id),
+        "Expected your published reply."
+      );
+      item = { root: comment.in_reply_to_id, reply };
+    }
+    const current = await gh.pull(pr);
+    check(!head || head === current.head, "Head changed.");
+    check(item, "Reply is not queued.");
+    check(
+      (revision ?? initial.revision) === queue.read(repo, pr).revision,
+      "Queue changed. Refresh."
+    );
+    if (!remove) {
+      check(
+        !db
+          .query("SELECT 1 FROM claims WHERE repo=? AND reply=?")
+          .get(repo, reply),
+        "Already submitted."
+      );
+      check(initial.replies.length < 30, "Queue full.");
+    }
+    queue.mark(repo, pr, item, remove ? "removed" : "queued");
+    return selection(repo, pr);
+  }
+  app.post("/queue", bodyLimit({ maxSize: 2048 }), async (c) => {
+    const { repo, pr, reply, remove, revision } = await c.req.json();
+    check(
+      typeof remove === "boolean" && Number.isSafeInteger(revision),
+      "Invalid queue change."
+    );
+    return c.json(await change(repo, pr, reply, remove, undefined, revision));
+  });
+  async function start(
+    repo: string,
+    pr: number,
+    principal: string,
+    head: string,
+    preview: string
+  ) {
+    const baseline = preview.split(".")[0];
+    const { replies } = selection(repo, pr);
+    return (
+      await submit(
+        { repo, pr, head, baseline, replies },
+        { principal, preview }
+      )
+    ).job.id;
+  }
+  async function restart(
+    repo: string,
+    pr: number,
+    id: string,
+    head: string,
+    pauseId?: string
+  ) {
+    const { gh, store } = repository(repo);
+    check((await gh.pull(pr)).head === head, "Head changed.");
+    const job = store.recent(pr, true)[0];
+    check(
+      job?.id === id &&
+        (pauseId
+          ? job.status === "paused" && job.pauseId === pauseId
+          : job.status === "failed" && job.retryable),
+      "Cannot restart this job."
+    );
+    check(head === (job.tip ?? job.head), "Branch moved.");
+    return (await submit({ ...job, pauseId })).job.id;
+  }
   app.all("*", (c) => c.json({ error: "Unknown agent endpoint." }, 404));
-  return { app, settle: () => Promise.all([...active]) };
+  return {
+    app,
+    service: {
+      db,
+      author: config.author,
+      repos: [...repositories.keys()],
+      selection,
+      change,
+      preview,
+      start,
+      restart,
+      verify: async (repo: string, pr: number) =>
+        (await repository(repo).gh.pull(pr)).head,
+      states: (repo: string, pr: number) => queue.read(repo, pr).states,
+      jobs: (repo: string, pr: number) =>
+        repository(repo)
+          .store.recent(pr, true, true)
+          .map(
+            ({
+              id,
+              head,
+              baseline,
+              replies,
+              status,
+              stage,
+              pauseId,
+              retryable,
+              comments,
+              acceptedAt,
+              startedAt,
+              confirmedPush,
+              completedAt,
+              fixRun,
+              reviewRun,
+            }) => ({
+              id,
+              head,
+              baseline,
+              replies,
+              status,
+              stage,
+              pauseId,
+              retryable,
+              comments,
+              acceptedAt,
+              startedAt,
+              confirmedPush,
+              completedAt,
+              fixProvider: fixRun?.provider,
+              reviewProvider: reviewRun?.provider,
+            })
+          ),
+    },
+    settle: () => Promise.all([...active]),
+  };
 }
 
 const allowed = new Set([
@@ -709,7 +925,11 @@ export function parseRepositories(value: unknown): Target[] {
   });
 }
 
-export function agentRoutes(env: NodeJS.ProcessEnv = process.env) {
+export type WorkerService = ReturnType<typeof createWorker>["service"];
+export function agentRoutes(
+  env: NodeJS.ProcessEnv = process.env,
+  register?: (service: WorkerService) => void
+) {
   const file = env.PULLDASH_AGENT_REPOS_FILE;
   if (file === undefined && !env.PULLDASH_AGENT_REPO)
     return new Hono()
@@ -750,8 +970,10 @@ export function agentRoutes(env: NodeJS.ProcessEnv = process.env) {
     "Invalid agent settings."
   );
   const db = new Database(setting("DB"), { create: true });
-  return createWorker(config, db, {
+  const worker = createWorker(config, db, {
     prepare: async (...args) => (await import("./runner")).prepare(...args),
     review: async (...args) => (await import("./runner")).review(...args),
-  }).app;
+  });
+  register?.(worker.service);
+  return worker.app;
 }

@@ -4,9 +4,11 @@
   "description": "Fast, filterable PR review. Entirely client-side.",
   "type": "module",
   "bin": {
+    "pull": "./src/cli/pull.ts",
     "pulldash": "./dist/pulldash"
   },
   "files": [
+    "src/cli/pull.ts",
     "dist"
   ],
   "main": "dist/electron/main.js",

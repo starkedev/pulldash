@@ -2,6 +2,7 @@ import { test, expect } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   agentLabel,
+  reconcileQueue,
   remaining,
   AgentPatch,
   ResumeGroup,
@@ -86,4 +87,21 @@ test("a stale full diff permits resuming only the saved review", () => {
   expect(render()).toContain(" disabled=");
   expect(render("pushed")).toContain("Resume review");
   expect(render("pushed")).not.toContain(" disabled=");
+});
+
+test("stale queue polls preserve the selection and a shared edit resets the range", () => {
+  const group = {
+    revision: 3,
+    head: "a",
+    baseline: "b",
+    replies: [{ root: 1, reply: 2 }],
+  };
+  for (const revision of [2, 3])
+    expect(reconcileQueue(group, { revision, replies: [] })).toBe(group);
+  expect(reconcileQueue(group, { revision: 4, replies: [] })).toEqual({
+    head: "",
+    baseline: "",
+    revision: 4,
+    replies: [],
+  });
 });

@@ -11,7 +11,12 @@ import { useGitHubStore, useCurrentUser } from "../contexts/github";
 import { useCanWrite } from "../contexts/auth";
 
 type Reply = { root: number; reply: number };
-type Group = { head: string; baseline: string; replies: Reply[] };
+type Group = {
+  revision?: number;
+  head: string;
+  baseline: string;
+  replies: Reply[];
+};
 type Provider = "Codex" | "Claude" | "agy";
 type Job = Group & {
   fixRun?: { provider: Provider };
@@ -52,6 +57,15 @@ function load(scope: string): Group {
       return group;
   } catch {}
   return empty;
+}
+
+export function reconcileQueue(
+  current: Group,
+  next: { revision: number; replies: Reply[] }
+) {
+  return next.revision <= (current.revision ?? -1)
+    ? current
+    : { ...empty, ...next };
 }
 
 export function remaining(group: Group, jobs: Job[]): Group {
@@ -229,7 +243,8 @@ function AgentSession({
   const query = new URLSearchParams({ repo, pr: String(pr) }).toString();
   const [key, setKey] = useState(unlocked?.user === user ? unlocked.key : "");
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [group, setGroup] = useState(() => load(scope));
+  const [group, setGroup] = useState(empty);
+  const [local, setLocal] = useState(() => load(scope).replies);
   const current = useRef(group);
   const [range, setRange] = useState<Range>();
   const [busy, setBusy] = useState(false);
@@ -251,17 +266,28 @@ function AgentSession({
     setError("");
     setBusy(false);
     setRefresh(0);
-    current.current = load(scope);
+    setLocal(load(scope).replies);
+    current.current = empty;
     setGroup(current.current);
   }
   function save(next: Group) {
     current.current = next;
     setGroup(next);
+  }
+  function remember(replies: Reply[]) {
+    if (activeScope.current === scope) setLocal(replies);
     try {
-      sessionStorage.setItem(scope, JSON.stringify(next));
+      sessionStorage.setItem(scope, JSON.stringify({ ...empty, replies }));
     } catch {
-      setError("Queue saved in memory only. Submit before reloading.");
+      report(new Error("Local queue unavailable. Keep this tab open."));
     }
+  }
+  function syncQueue(next: { revision: number; replies: Reply[] }) {
+    if (activeScope.current !== scope) return;
+    const updated = reconcileQueue(current.current, next);
+    if (updated === current.current) return;
+    save(updated);
+    setRange(undefined);
   }
   function report(e: unknown) {
     if (activeScope.current !== scope) return;
@@ -285,13 +311,14 @@ function AgentSession({
     let timer: number | undefined;
     async function poll(wasActive: boolean, summary: boolean) {
       try {
-        const result = await request<{ jobs: Job[] }>(
-          "status?" + query + (summary ? "&summary=1" : ""),
-          key
-        );
+        const result = await request<{
+          jobs: Job[];
+          queue: { revision: number; replies: Reply[] };
+        }>("status?" + query + (summary ? "&summary=1" : ""), key);
         if (closed) return;
         unlocked = { user, key };
         setLoaded(true);
+        syncQueue(result.queue);
         const active = result.jobs.some((j) => j.status === "running");
         // Fetch patch bytes once when work finishes, never on the polling interval.
         if (summary && !active) return poll(true, false);
@@ -321,7 +348,27 @@ function AgentSession({
       }
     }
     void poll(refresh > 0, running);
+    const focus = () => {
+      void request<{
+        queue: { revision: number; replies: Reply[] };
+        jobs: Job[];
+      }>("status?" + query + "&summary=1", key)
+        .then((result) => {
+          if (closed) return;
+          syncQueue(result.queue);
+          if (
+            result.jobs[0]?.id !== jobs[0]?.id ||
+            result.jobs[0]?.status !== jobs[0]?.status
+          )
+            setRefresh((n) => n + 1);
+        })
+        .catch((e) => {
+          if (!closed) report(e);
+        });
+    };
+    window.addEventListener("focus", focus);
     return () => {
+      window.removeEventListener("focus", focus);
       closed = true;
       window.clearTimeout(timer);
     };
@@ -369,6 +416,7 @@ function AgentSession({
     head,
     baseline,
     replies,
+    revision,
     pauseId,
   }: Group & { pauseId?: string }) {
     setBusy(true);
@@ -380,6 +428,7 @@ function AgentSession({
         head,
         baseline,
         replies,
+        revision,
         pauseId,
       });
       if (activeScope.current !== scope) return;
@@ -391,20 +440,32 @@ function AgentSession({
       if (activeScope.current === scope) setBusy(false);
     }
   }
-  function queue(root: number, reply: number) {
-    if (activeScope.current !== scope) {
-      const prior = load(scope);
-      sessionStorage.setItem(
-        scope,
-        JSON.stringify({
-          ...empty,
-          replies: [...prior.replies, { root, reply }],
-        })
-      );
-      return;
+  async function changeQueue(root: number, reply: number, remove: boolean) {
+    if (!remove) {
+      const prior = load(scope).replies.filter((r) => r.reply !== reply);
+      remember([...prior, { root, reply }]);
     }
-    setRange(undefined);
-    save({ ...empty, replies: [...current.current.replies, { root, reply }] });
+    if (activeScope.current !== scope) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await request<{ revision: number; replies: Reply[] }>(
+        "queue",
+        key,
+        { repo, pr, reply, remove, revision: current.current.revision }
+      );
+      if (activeScope.current !== scope) return;
+      syncQueue(result);
+      remember(load(scope).replies.filter((r) => r.reply !== reply));
+    } catch (e) {
+      report(e);
+      setRefresh((n) => n + 1);
+    } finally {
+      if (activeScope.current === scope) setBusy(false);
+    }
+  }
+  function queue(root: number, reply: number) {
+    void changeQueue(root, reply, false);
     if (panel.current) panel.current.open = true;
   }
   const locked = busy || running || stale;
@@ -493,6 +554,29 @@ function AgentSession({
                 Lock
               </button>
             </div>
+            {local
+              .filter((r) => !group.replies.some((q) => q.reply === r.reply))
+              .map(({ root, reply }) => (
+                <div key={reply}>
+                  Published reply {reply} has a local queue entry.
+                  <button
+                    className={button}
+                    disabled={busy}
+                    onClick={() => queue(root, reply)}
+                  >
+                    Add to shared queue
+                  </button>
+                  <button
+                    className={button}
+                    disabled={busy}
+                    onClick={() =>
+                      remember(local.filter((r) => r.reply !== reply))
+                    }
+                  >
+                    Dismiss local entry
+                  </button>
+                </div>
+              ))}
             {group.replies.map(({ root, reply }) => (
               <div className="flex gap-2 items-center" key={reply}>
                 <a
@@ -506,13 +590,7 @@ function AgentSession({
                 <button
                   className={button}
                   disabled={busy}
-                  onClick={() => {
-                    setRange(undefined);
-                    save({
-                      ...empty,
-                      replies: group.replies.filter((r) => r.reply !== reply),
-                    });
-                  }}
+                  onClick={() => void changeQueue(root, reply, true)}
                 >
                   Remove from queue
                 </button>

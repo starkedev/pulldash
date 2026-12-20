@@ -1,5 +1,7 @@
 # Self-Hosting Pulldash
 
+For agent access, see the [Pull CLI setup and permissions](cli.md).
+
 Pulldash is client-side first: the browser calls GitHub's API directly using your browser-stored OAuth or PAT token, while the lightweight Node/Bun server (`src/node/main.ts`) serves the built bundle (`dist/browser`) and proxies GitHub's Device Authorization endpoints (`/api/auth/device/*`).
 
 Keep all private configuration under `~/.config/pulldash/` so nothing sensitive is committed to the repository.

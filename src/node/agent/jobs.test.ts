@@ -56,6 +56,8 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     stale: false,
     paused: "",
     pushes: 0,
+    failPush: false,
+    body: "please fix",
     oldHeadReads: 0,
     fallback: false,
     reuseThread: false,
@@ -89,6 +91,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
         tip: state.tip,
         patch: baseline === state.tip ? "" : baseline + ".." + state.tip,
         async push() {
+          if (state.failPush) throw Error("rejected");
           state.pushes++;
           expect(state.head).toBe(head);
           state.head = state.tip;
@@ -159,7 +162,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
         ...[2, 4, 6, 8].map((id) => ({
           id,
           user: { login: state.login },
-          body: "please fix",
+          body: state.body,
           in_reply_to_id: id === 4 ? 3 : 1,
         })),
         ...posted,
@@ -577,4 +580,77 @@ test("two repositories use independent checks, claims and review baselines for t
     tip: next,
   });
   expect((await (await read(loom, "status")).json()).jobs[0].tip).toBe(fix);
+});
+
+test("browser and CLI share one queue, previews reject edits and older actions survive the status limit", async () => {
+  const { worker, state, db } = fixture();
+  const s = worker.service,
+    repo = config.repo;
+  const change = async (reply: number, revision: number, remove = false) =>
+    worker.app.request("/queue", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ repo, pr: 1, reply, revision, remove }),
+    });
+  expect((await change(2, 0)).status).toBe(200);
+  const first = await s.preview(repo, 1, "a");
+  expect(first.replies).toMatchObject([
+    { root: 1, reply: 2, body: "please fix" },
+  ]);
+  expect((await change(4, 0)).status).toBe(409);
+  await s.change(repo, 1, 4, false, initial);
+  expect(
+    (await (await worker.app.request("/status" + query, { headers })).json())
+      .queue.replies
+  ).toEqual(group.replies);
+  await s.change(repo, 1, 4, true, initial);
+  expect(s.states(repo, 1).get(4)).toBe("removed");
+  await expect(s.start(repo, 1, "a", initial, first.preview)).rejects.toThrow(
+    "Preview changed"
+  );
+  const current = await s.preview(repo, 1, "a");
+  state.body = "edited";
+  await expect(s.start(repo, 1, "a", initial, current.preview)).rejects.toThrow(
+    "Preview changed"
+  );
+  state.body = "please fix";
+  await expect(s.start(repo, 1, "b", initial, current.preview)).rejects.toThrow(
+    "Preview changed"
+  );
+  const id = await s.start(repo, 1, "a", initial, current.preview);
+  expect(s.selection(repo, 1).replies).toHaveLength(0);
+  await worker.settle();
+  expect(state.pushes).toBe(1);
+  await expect(s.change(repo, 1, 2, false, fix)).rejects.toThrow(
+    "Already submitted"
+  );
+  for (let i = 0; i < 21; i++)
+    db.run("INSERT INTO jobs VALUES(?,?,1,'done',?)", [
+      String(i),
+      repo,
+      JSON.stringify({ job: { id: String(i), replies: [] } }),
+    ]);
+  expect(s.jobs(repo, 1).at(-1)).toMatchObject({
+    id,
+    status: "done",
+    confirmedPush: fix,
+    startedAt: expect.any(String),
+    acceptedAt: expect.any(String),
+    completedAt: expect.any(String),
+    fixProvider: "Codex",
+    reviewProvider: "Claude",
+  });
+  expect(JSON.stringify(s.jobs(repo, 1))).not.toContain("builder");
+});
+test("unconfirmed pushes stay distinct from a verified push with a failed publication", async () => {
+  for (const failPush of [true, false]) {
+    const { state, submit, worker } = fixture();
+    state.failPush = failPush;
+    state.lost = true;
+    await submit();
+    await worker.settle();
+    const job = worker.service.jobs(config.repo, 1)[0];
+    expect(job.status).toBe("failed");
+    expect(job.confirmedPush).toBe(failPush ? undefined : fix);
+  }
 });
