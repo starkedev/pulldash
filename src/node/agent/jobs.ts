@@ -1,0 +1,605 @@
+import { Database } from "bun:sqlite";
+import { timingSafeEqual } from "node:crypto";
+import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+
+type Config = {
+  repo: string;
+  author: string;
+  prefix: string;
+  origin: string;
+  key: string;
+  token: string;
+};
+type Runner = {
+  prepare(
+    repo: string,
+    branch: string,
+    head: string,
+    baseline: string,
+    context: string
+  ): Promise<{
+    tip: string;
+    summary: string;
+    patch: string;
+    push(): Promise<void>;
+    dispose?(): Promise<void> | void;
+  }>;
+  review(context: string, patch: string): Promise<string>;
+};
+type Reply = { root: number; reply: number };
+type RequestData = {
+  repo: string;
+  pr: number;
+  head: string;
+  baseline: string;
+  replies: Reply[];
+};
+type Provider = "Codex" | "Claude";
+type Job = RequestData & {
+  id: string;
+  status: "running" | "failed" | "done";
+  stage: string;
+  error?: string;
+  retryable?: boolean;
+  tip?: string;
+  patch?: string;
+  comments: { id: number; provider: Provider }[];
+};
+type RecordData = {
+  job: Job;
+  branch: string;
+  context: string;
+  reviewContext: string;
+  summary?: string;
+  findings?: string;
+  pending?: { root: number; body: string };
+};
+type Comment = {
+  id: number;
+  user: { login: string };
+  body: string;
+  in_reply_to_id?: number;
+  original_commit_id: string;
+  path: string;
+  diff_hunk: string;
+};
+class Problem extends Error {}
+function check(value: unknown, message: string): asserts value {
+  if (!value) throw new Problem(message);
+}
+function positive(n: unknown): n is number {
+  return Number.isSafeInteger(n) && Number(n) > 0;
+}
+function sha(value: unknown) {
+  return typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
+}
+function rootsOf(replies: Reply[]) {
+  return [...new Set(replies.map((r) => r.root))];
+}
+
+async function readJSON(response: Response) {
+  check(
+    response.ok && response.body,
+    "GitHub request failed. Check permissions and rate limits."
+  );
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = response.body.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > 4_000_000) {
+      await reader.cancel();
+      throw new Problem("GitHub response too large.");
+    }
+    chunks.push(value);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString());
+}
+
+function github(
+  config: Config,
+  send: (url: string, init: RequestInit) => Promise<Response>
+) {
+  async function request<T>(path: string, body?: string): Promise<T> {
+    const response = await send(
+      "https://api.github.com/repos/" + config.repo + "/pulls/" + path,
+      {
+        method: body ? "POST" : "GET",
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
+        headers: {
+          Authorization: "Bearer " + config.token,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "pulldash-worker",
+          "Content-Type": "application/json",
+        },
+        body: body ? JSON.stringify({ body }) : undefined,
+      }
+    );
+    return readJSON(response);
+  }
+  async function list<T>(pr: number, kind: "comments" | "commits") {
+    const items: T[] = [];
+    for (let page = 1; page <= 10; page++) {
+      const rows = await request<T[]>(
+        pr + "/" + kind + "?per_page=100&page=" + page
+      );
+      check(Array.isArray(rows), "Invalid GitHub page.");
+      items.push(...rows);
+      if (rows.length < 100) return items;
+    }
+    throw new Problem("PR exceeds the page limit.");
+  }
+  async function pull(pr: number) {
+    const data = await request<{
+      state: string;
+      user: { login: string };
+      head: {
+        sha: string;
+        ref: string;
+        repo: { full_name: string; default_branch: string } | null;
+      };
+      base: { ref: string };
+      commits: number;
+    }>(String(pr));
+    const h = data.head;
+    check(
+      data.state === "open" &&
+        data.user.login === config.author &&
+        h.repo?.full_name === config.repo &&
+        h.ref.startsWith(config.prefix) &&
+        h.ref !== data.base.ref &&
+        h.ref !== h.repo.default_branch &&
+        sha(h.sha),
+      "Only open, trusted feature branches are eligible."
+    );
+    return { head: h.sha, branch: h.ref, count: data.commits };
+  }
+  async function inspect(pr: number, roots: number[]) {
+    check(
+      roots.length > 0 && roots.length <= 30 && roots.every(positive),
+      "Select 1–30 threads."
+    );
+    const info = await pull(pr);
+    const commits = (await list<{ sha: string }>(pr, "commits")).map(
+      (c) => c.sha
+    );
+    check(
+      commits.length === info.count &&
+        commits.every(sha) &&
+        commits.at(-1) === info.head,
+      "Incomplete or changed commit history."
+    );
+    const comments = await list<Comment>(pr, "comments");
+    const threads = roots.map((root) => {
+      const first = comments.find((c) => c.id === root && !c.in_reply_to_id);
+      check(first, "Thread is missing from this PR.");
+      return {
+        first,
+        replies: comments.filter((c) => c.in_reply_to_id === root),
+      };
+    });
+    const originals = new Set(threads.map((t) => t.first.original_commit_id));
+    const first = threads[0].first.original_commit_id;
+    return {
+      ...info,
+      commits,
+      threads,
+      suggested: originals.size === 1 && commits.includes(first) ? first : null,
+    };
+  }
+  return {
+    pull,
+    inspect,
+    comments: (pr: number) => list<Comment>(pr, "comments"),
+    reply: (pr: number, root: number, body: string) =>
+      request<Comment>(pr + "/comments/" + root + "/replies", body),
+  };
+}
+
+function history(db: Database, repo: string) {
+  db.run(`CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, repo TEXT, pr INTEGER, state TEXT, data TEXT);
+ CREATE UNIQUE INDEX IF NOT EXISTS active ON jobs(repo,pr) WHERE state='running';
+ CREATE TABLE IF NOT EXISTS claims(repo TEXT,reply INTEGER,job TEXT,PRIMARY KEY(repo,reply));`);
+  function records(sql: string, ...args: (string | number)[]) {
+    return db
+      .query<{ data: string }, (string | number)[]>(
+        "SELECT data FROM jobs WHERE repo=? AND " + sql
+      )
+      .all(repo, ...args)
+      .map((row) => JSON.parse(row.data) as RecordData);
+  }
+  function save(record: RecordData) {
+    const j = record.job;
+    db.run(
+      "INSERT INTO jobs VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,data=excluded.data",
+      [j.id, repo, j.pr, j.status, JSON.stringify(record)]
+    );
+  }
+  const insert = db.transaction((record: RecordData) => {
+    const j = record.job;
+    save(record);
+    for (const r of j.replies)
+      db.run("INSERT INTO claims VALUES(?,?,?)", [repo, r.reply, j.id]);
+  });
+  return {
+    save,
+    insert,
+    active: () => records("state='running'"),
+    recent: (pr: number, summary = false) => {
+      // Keep patches and private thread context out of polling responses.
+      const projection = summary
+        ? "json_remove(json_extract(data, '$.job'), '$.patch')"
+        : "json_extract(data, '$.job')";
+      return db
+        .query<{ job: string }, [string, number]>(
+          `SELECT ${projection} AS job FROM jobs WHERE repo=? AND pr=? ORDER BY rowid DESC LIMIT 20`
+        )
+        .all(repo, pr)
+        .map((row) => JSON.parse(row.job) as Job);
+    },
+    baseline: (pr: number) =>
+      records(
+        "pr=? AND state='done' AND length(json_extract(data,'$.job.patch'))>0 ORDER BY rowid DESC LIMIT 1",
+        pr
+      )[0]?.job.tip ?? null,
+    previous: (data: RequestData) => {
+      const existing = records(
+        "id=(SELECT job FROM claims WHERE repo=? AND reply=?)",
+        repo,
+        data.replies[0].reply
+      )[0];
+      const candidate = existing?.job;
+      if (candidate)
+        check(
+          candidate.pr === data.pr &&
+            candidate.head === data.head &&
+            candidate.baseline === data.baseline &&
+            JSON.stringify(candidate.replies) === JSON.stringify(data.replies),
+          "Reply already submitted."
+        );
+      return existing;
+    },
+  };
+}
+
+export function createWorker(
+  config: Config,
+  db: Database,
+  runner: Runner,
+  send: (url: string, init: RequestInit) => Promise<Response> = fetch
+) {
+  const gh = github(config, send);
+  const store = history(db, config.repo);
+  const active = new Set<Promise<void>>();
+  async function run(record: RecordData, resuming: boolean) {
+    const j = record.job;
+    function checkpoint(stage: string) {
+      j.stage = stage;
+      store.save(record);
+    }
+    async function verify(expected: string) {
+      const current = await gh.pull(j.pr);
+      check(
+        current.branch === record.branch && current.head === expected,
+        "PR moved. Check the branch before submitting again."
+      );
+    }
+    async function publish(provider: Provider, text: string) {
+      check(
+        text.trim() && text.length < 60000,
+        "Agent output is empty or too large."
+      );
+      const roots = rootsOf(j.replies);
+      const published = j.comments.filter(
+        (c) => c.provider === provider
+      ).length;
+      for (const root of roots.slice(published)) {
+        const body =
+          "**" +
+          provider +
+          "**\n\n" +
+          text +
+          "\n\n<!-- pulldash " +
+          j.id +
+          " " +
+          root +
+          " " +
+          provider +
+          " -->";
+        let comment: Comment | undefined;
+        if (record.pending) {
+          check(
+            record.pending.root === root && record.pending.body === body,
+            "Publication record changed."
+          );
+          const matches = (await gh.comments(j.pr)).filter(
+            (c) =>
+              c.body === body &&
+              c.user.login === config.author &&
+              c.in_reply_to_id === root
+          );
+          check(
+            matches.length === 1,
+            "Uncertain reply. Inspect the thread before continuing."
+          );
+          comment = matches[0];
+        } else {
+          record.pending = { root, body };
+          checkpoint("Publishing " + provider + " reply");
+          comment = await gh.reply(j.pr, root, body);
+        }
+        check(
+          positive(comment.id) &&
+            comment.user.login === config.author &&
+            comment.in_reply_to_id === root &&
+            comment.body === body,
+          "Could not verify published reply."
+        );
+        j.comments.push({ id: comment.id, provider });
+        delete record.pending;
+        store.save(record);
+      }
+    }
+    try {
+      if (!resuming) {
+        const result = await runner.prepare(
+          j.repo,
+          record.branch,
+          j.head,
+          j.baseline,
+          record.context
+        );
+        try {
+          check(
+            sha(result.tip) &&
+              result.patch.length <= 500000 &&
+              result.summary.trim() &&
+              result.summary.length < 58000,
+            "Invalid or oversized agent result."
+          );
+          await verify(j.head);
+          j.tip = result.tip;
+          j.patch = result.patch;
+          record.summary = result.summary;
+          checkpoint("Checking push");
+          if (j.tip !== j.head) await result.push();
+        } finally {
+          await result.dispose?.();
+        }
+      }
+      check(
+        j.tip && record.summary,
+        "Interrupted before push. Inspect and start a new group."
+      );
+      await verify(j.tip);
+      const link =
+        j.tip !== j.head
+          ? "Fixed in [" +
+            j.tip.slice(0, 8) +
+            "](https://github.com/" +
+            j.repo +
+            "/commit/" +
+            j.tip +
+            ").\n\n"
+          : "";
+      await publish("Codex", link + record.summary);
+      if (j.patch) {
+        if (!record.findings) {
+          checkpoint("Claude reviewing changes");
+          record.findings = await runner.review(record.reviewContext, j.patch);
+          store.save(record);
+        }
+        await verify(j.tip);
+        await publish("Claude", record.findings);
+      }
+      j.status = "done";
+      checkpoint("Complete");
+    } catch (error) {
+      j.status = "failed";
+      j.retryable = !!j.tip;
+      j.error =
+        error instanceof Problem
+          ? error.message
+          : "Stopped during " +
+            j.stage +
+            ". Inspect the PR and worker configuration.";
+      store.save(record);
+    }
+  }
+  function launch(record: RecordData, resuming = false) {
+    const task = run(record, resuming).finally(() => active.delete(task));
+    active.add(task);
+  }
+  for (const record of store.active()) launch(record, true);
+  const app = new Hono();
+  app.onError((err, c) =>
+    err instanceof Problem
+      ? c.json({ error: err.message }, 409)
+      : c.json({ error: "Agent service unavailable." }, 503)
+  );
+  app.get("/enabled", (c) =>
+    c.json({ enabled: c.req.query("repo") === config.repo })
+  );
+  app.use("*", async (c, next) => {
+    c.header("Cache-Control", "no-store");
+    const origin =
+      c.req.header("Origin") ??
+      (c.req.method === "GET"
+        ? URL.parse(c.req.header("Referer") ?? "")?.origin
+        : null);
+    const supplied = Buffer.from(c.req.header("X-Pulldash-Key") ?? "");
+    const expected = Buffer.from(config.key);
+    if (
+      origin !== config.origin ||
+      supplied.length !== expected.length ||
+      !timingSafeEqual(supplied, expected)
+    )
+      return c.json(
+        { error: "Unlock the agent worker on its configured origin." },
+        403
+      );
+    return next();
+  });
+  function target(repo: unknown, pr: unknown): asserts pr is number {
+    check(repo === config.repo && positive(pr), "Invalid repository or PR.");
+  }
+  app.get("/status", (c) => {
+    const pr = Number(c.req.query("pr"));
+    target(c.req.query("repo"), pr);
+    return c.json({ jobs: store.recent(pr, c.req.query("summary") === "1") });
+  });
+  app.get("/preflight", async (c) => {
+    const pr = Number(c.req.query("pr"));
+    target(c.req.query("repo"), pr);
+    const { head, commits, suggested } = await gh.inspect(
+      pr,
+      (c.req.query("roots") ?? "").split(",").map(Number)
+    );
+    return c.json({ head, commits, suggested, baseline: store.baseline(pr) });
+  });
+  app.post(
+    "/jobs",
+    bodyLimit({
+      maxSize: 16384,
+      onError: (c) => c.json({ error: "Group too large." }, 413),
+    }),
+    async (c) => {
+      check(
+        c.req.header("Content-Type")?.split(";")[0] === "application/json",
+        "Expected JSON."
+      );
+      const input = await c.req.json<RequestData>().catch(() => null);
+      check(input, "Missing group.");
+      const { pr, repo, head, baseline } = input;
+      target(repo, pr);
+      check(
+        sha(head) &&
+          sha(baseline) &&
+          Array.isArray(input.replies) &&
+          input.replies.length > 0 &&
+          input.replies.length <= 30,
+        "Invalid group."
+      );
+      const replies = input.replies
+        .map((r) => {
+          check(positive(r?.root) && positive(r?.reply), "Invalid reply.");
+          return { root: r.root, reply: r.reply };
+        })
+        .sort((a, b) => a.reply - b.reply);
+      const data = { repo, pr, head, baseline, replies };
+      const prior = store.previous(data);
+      if (prior) {
+        if (prior.job.status === "failed" && prior.job.retryable) {
+          check(
+            store.recent(pr, true)[0]?.id === prior.job.id,
+            "A newer group superseded this attempt."
+          );
+          prior.job.status = "running";
+          delete prior.job.retryable;
+          delete prior.job.error;
+          store.save(prior);
+          launch(prior, true);
+        }
+        return c.json(prior.job);
+      }
+      const info = await gh.inspect(pr, rootsOf(replies));
+      check(
+        head === info.head &&
+          info.commits.includes(baseline) &&
+          baseline === (store.baseline(pr) ?? baseline),
+        "Head or baseline changed. Reload the review."
+      );
+      for (const r of replies) {
+        const reply = info.threads
+          .find((t) => t.first.id === r.root)
+          ?.replies.find((c) => c.id === r.reply);
+        check(
+          reply?.user.login === config.author,
+          "Reply author or thread does not match."
+        );
+      }
+      const context = JSON.stringify(
+        info.threads.map(({ first, replies: thread }) => ({
+          root: first.id,
+          path: first.path,
+          hunk: first.diff_hunk,
+          finding: first.body,
+          replies: thread.map((c) => ({
+            author: c.user.login,
+            body: c.body,
+            selected: replies.some((r) => r.reply === c.id),
+          })),
+        }))
+      );
+      check(context.length <= 100000, "Selected threads too large.");
+      const job: Job = {
+        ...data,
+        id: crypto.randomUUID(),
+        stage: "Codex working",
+        status: "running",
+        comments: [],
+      };
+      // Only the incremental patch supplies code to Claude, never the old hunk.
+      const reviewContext = JSON.stringify(
+        info.threads.map(({ first, replies: thread }) => ({
+          path: first.path,
+          finding: first.body,
+          requests: thread
+            .filter((c) => replies.some((r) => r.reply === c.id))
+            .map((c) => c.body),
+        }))
+      );
+      const record = { job, branch: info.branch, context, reviewContext };
+      const concurrent = store.previous(data);
+      if (concurrent) return c.json(concurrent.job);
+      try {
+        store.insert(record);
+      } catch {
+        throw new Problem(
+          "PR busy or reply already submitted. Refresh status."
+        );
+      }
+      launch(record);
+      return c.json(job, 202);
+    }
+  );
+  app.all("*", (c) => c.json({ error: "Unknown agent endpoint." }, 404));
+  return { app, settle: () => Promise.all([...active]) };
+}
+
+export function agentRoutes(env: NodeJS.ProcessEnv = process.env) {
+  if (!env.PULLDASH_AGENT_REPO)
+    return new Hono()
+      .get("/enabled", (c) => c.json({ enabled: false }))
+      .all("*", (c) => c.json({ error: "Agent disabled." }, 404));
+  function setting(name: string) {
+    const value = env["PULLDASH_AGENT_" + name];
+    check(value, "Missing agent setting " + name);
+    return value;
+  }
+  const config = {
+    repo: setting("REPO"),
+    author: setting("AUTHOR"),
+    prefix: setting("BRANCH_PREFIX"),
+    origin: setting("ORIGIN"),
+    key: setting("KEY"),
+    token: setting("GITHUB_TOKEN"),
+  };
+  check(
+    /^[\w-]+\/[\w.-]+$/.test(config.repo) &&
+      config.key.length >= 32 &&
+      config.prefix.endsWith("/") &&
+      config.origin.startsWith("https://") &&
+      new URL(config.origin).origin === config.origin,
+    "Invalid agent settings."
+  );
+  const db = new Database(setting("DB"), { create: true });
+  return createWorker(config, db, {
+    prepare: async (...args) => (await import("./runner")).prepare(...args),
+    review: async (...args) => (await import("./runner")).review(...args),
+  }).app;
+}

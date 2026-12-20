@@ -1,0 +1,69 @@
+import { test, expect } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  agentLabel,
+  remaining,
+  AgentPatch,
+  withCachedPatches,
+} from "./agent-review";
+
+test("a restored queue drops only acknowledged reply IDs and keeps new work in the same thread", () => {
+  const group = {
+    head: "a",
+    baseline: "b",
+    replies: [
+      { root: 1, reply: 2 },
+      { root: 3, reply: 4 },
+    ],
+  };
+  const job = {
+    ...group,
+    id: "job",
+    status: "running" as const,
+    stage: "fix",
+    comments: [
+      { id: 10, provider: "Codex" as const },
+      { id: 11, provider: "Claude" as const },
+    ],
+  };
+  expect(remaining(group, [])).toBe(group);
+  expect(remaining(group, [job]).replies).toEqual([]);
+  const next = { root: 1, reply: 5 };
+  expect(
+    remaining({ ...group, replies: [...group.replies, next] }, [job]).replies
+  ).toEqual([next]);
+  expect(agentLabel([job], 10)).toBe("Codex");
+  expect(agentLabel([job], 11)).toBe("Claude");
+  expect(agentLabel([job], 2)).toBeUndefined();
+});
+
+test("each round shows its range without mounting the patch until expanded", () => {
+  const output = renderToStaticMarkup(
+    <AgentPatch
+      job={{
+        baseline: "db741b90",
+        tip: "ca664821",
+        patch: "-old\n+<script>new</script>",
+      }}
+    />
+  );
+  expect(output).toContain("db741b90 → ca664821");
+  expect(output).not.toContain("<pre");
+});
+
+test("status polling retains only patches for matching job IDs", () => {
+  const base = {
+    head: "abc",
+    baseline: "def",
+    status: "running" as const,
+    stage: "review",
+    replies: [],
+    comments: [],
+  };
+  const old = { ...base, id: "old", patch: "first diff" };
+  const current = { ...base, id: "new", patch: undefined };
+  expect(withCachedPatches([old], [current, { ...base, id: "old" }])).toEqual([
+    current,
+    old,
+  ]);
+});

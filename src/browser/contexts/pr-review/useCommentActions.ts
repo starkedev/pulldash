@@ -123,20 +123,17 @@ export function useCommentActions() {
   };
 
   const replyToComment = async (commentId: number, body: string) => {
-    try {
-      const newComment = await github.createPRComment(
-        owner,
-        repo,
-        pr.number,
-        body,
-        {
-          reply_to_id: commentId,
-        }
-      );
-      store.addReply(newComment as ReviewComment);
-    } catch (error) {
-      console.error("Failed to reply to comment:", error);
-    }
+    const newComment = await github.createPRComment(
+      owner,
+      repo,
+      pr.number,
+      body,
+      {
+        reply_to_id: commentId,
+      }
+    );
+    store.addReply(newComment as ReviewComment);
+    return newComment.id;
   };
 
   return {

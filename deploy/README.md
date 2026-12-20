@@ -74,3 +74,25 @@ To keep `github.com` tidy, wrap the fenced block in `<details>`:
 ````
 
 Theme CSS variables available inside preview blocks: `--pd-bg`, `--pd-surface`, `--pd-fg`, `--pd-muted`, `--pd-border`, `--pd-accent` (also aliased as `--bg`, `--surface`, `--fg`, `--muted`, `--border`, `--accent`), plus `html[data-theme="dark"|"light"]`.
+
+## 5. Optional agent review groups
+
+The Bun server leaves agent work disabled unless you set `PULLDASH_AGENT_REPO`. Configure [the runner and its isolated test image](agent-runner.md) first. Only enable this on a trusted repository where you have permission to send source code and review comments to OpenAI and Anthropic. Submitting a group authorizes a tested push to the PR branch and GitHub replies in each selected thread.
+
+Set these values in the private service environment. Use one worker process and one private database per repository and operator.
+
+| Setting                        | Value                                                                                                                                             |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PULLDASH_AGENT_REPO`          | Exact GitHub name, e.g. `owner/project`                                                                                                           |
+| `PULLDASH_AGENT_AUTHOR`        | Exact GitHub login of the PR author, queued reply author and token owner                                                                          |
+| `PULLDASH_AGENT_BRANCH_PREFIX` | Trusted feature branch namespace ending in a slash, e.g. `task/`                                                                                  |
+| `PULLDASH_AGENT_ORIGIN`        | Exact HTTPS origin without trailing slash, e.g. `https://pull.example.org`                                                                        |
+| `PULLDASH_AGENT_KEY`           | Independent random operator secret of at least 32 characters. Enter it in Pulldash to unlock the worker.                                          |
+| `PULLDASH_AGENT_GITHUB_TOKEN`  | Fine-grained token limited to that repository with Contents and Pull requests read/write permissions                                              |
+| `PULLDASH_AGENT_DB`            | Absolute SQLite path in a private, persistent directory outside the web root. The database contains review text, patches and publication history. |
+
+Keep the public site behind access control. Preserve the browser's Origin and Referer headers. Restart the Bun service after configuration. Only the configured origin can unlock the worker. Forks and default or base branches are excluded.
+
+Queue up to 30 replies in one PR. Queuing publishes the replies to GitHub. Submit the group once you have checked the starting commit. The worker records the reviewed commit after publishing Claude's result. Further groups use that commit. Rewritten history, incomplete commit lists and oversized inputs stop the run.
+
+If a publication or review fails after a push, check the remote branch and thread. Resume the latest failed group to verify the pushed commit and reconcile any outstanding comment. The worker will not repeat an uncertain push or comment. If it cannot confirm the outcome, inspect the PR before starting a fresh group. A restart resumes interrupted jobs from recorded checkpoints. Keep the database across restarts.

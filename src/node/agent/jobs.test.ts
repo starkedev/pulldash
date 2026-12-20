@@ -1,0 +1,299 @@
+import { test, expect } from "bun:test";
+import { Hono } from "hono";
+import { Database } from "bun:sqlite";
+import { agentRoutes, createWorker } from "./jobs";
+const config = {
+  repo: "owner/project",
+  author: "owner",
+  origin: "https://pull.example.org",
+  key: "fixture",
+  token: "fixture",
+  prefix: "feature/",
+};
+const headers = {
+  "X-Pulldash-Key": config.key,
+  Origin: config.origin,
+  "Content-Type": "application/json",
+};
+const initial = "a".repeat(40),
+  fix = "b".repeat(40),
+  next = "c".repeat(40);
+const group = {
+  repo: config.repo,
+  pr: 1,
+  head: initial,
+  baseline: initial,
+  replies: [
+    { root: 1, reply: 2 },
+    { root: 3, reply: 4 },
+  ],
+};
+const query = "?repo=owner/project&pr=1";
+function fixture() {
+  const db = new Database(":memory:");
+  const state = {
+    head: initial,
+    tip: fix,
+    login: "owner",
+    lost: false,
+    branch: "feature/test",
+    stale: false,
+  };
+  const prepared: string[] = [];
+  const reviewed: string[] = [];
+  const posted: {
+    id: number;
+    body: string;
+    in_reply_to_id: number;
+    user: { login: string };
+  }[] = [];
+  const runner = {
+    async prepare(
+      _repo: string,
+      _branch: string,
+      head: string,
+      baseline: string,
+      context: string
+    ) {
+      prepared.push(context);
+      if (state.stale) state.head = next;
+      return {
+        summary: "summary",
+        tip: state.tip,
+        patch: baseline === state.tip ? "" : baseline + ".." + state.tip,
+        async push() {
+          expect(state.head).toBe(head);
+          state.head = state.tip;
+        },
+      };
+    },
+    async review(context: string, patch: string) {
+      expect(JSON.parse(context)[0]).toEqual({
+        path: "a",
+        finding: "finding",
+        requests: ["please fix"],
+      });
+      reviewed.push(patch);
+      return "No findings.";
+    },
+  };
+  async function send(url: string, init: RequestInit) {
+    const path = new URL(url).pathname;
+    const commits = [initial, fix, next].slice(
+      0,
+      [initial, fix, next].indexOf(state.head) + 1
+    );
+    if (path.endsWith("/1"))
+      return Response.json({
+        state: "open",
+        user: { login: config.author },
+        head: {
+          sha: state.head,
+          ref: state.branch,
+          repo: { full_name: config.repo, default_branch: "main" },
+        },
+        base: { ref: "main" },
+        commits: commits.length,
+      });
+    if (path.endsWith("/commits"))
+      return Response.json(commits.map((sha) => ({ sha })));
+    if (path.endsWith("/comments"))
+      return Response.json([
+        ...[1, 3].map((id) => ({
+          id,
+          original_commit_id: initial,
+          path: "a",
+          body: "finding",
+          diff_hunk: "context",
+        })),
+        ...[2, 4, 6, 8].map((id) => ({
+          id,
+          user: { login: state.login },
+          body: "please fix",
+          in_reply_to_id: id === 4 ? 3 : 1,
+        })),
+        ...posted,
+      ]);
+    if (init.method === "POST" && path.endsWith("/replies")) {
+      const reply = {
+        id: 100 + posted.length,
+        in_reply_to_id: Number(path.split("/").at(-2)),
+        body: JSON.parse(String(init.body)).body,
+        user: { login: config.author },
+      };
+      posted.push(reply);
+      if (state.lost) {
+        state.lost = false;
+        throw Error("connection lost");
+      }
+      return Response.json(reply);
+    }
+    throw Error(path);
+  }
+  const start = () => createWorker(config, db, runner, send);
+  const worker = start();
+  const app = new Hono().route("/api/agent", worker.app);
+  const submit = (data = group) =>
+    app.request("/api/agent/jobs", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(data),
+    });
+  const status = async (summary = false) =>
+    (
+      await (
+        await app.request(
+          "/api/agent/status" + query + (summary ? "&summary=1" : ""),
+          {
+            headers: {
+              "X-Pulldash-Key": config.key,
+              Referer: config.origin + "/project/1",
+            },
+          }
+        )
+      ).json()
+    ).jobs[0];
+  return {
+    worker,
+    db,
+    start,
+    submit,
+    status,
+    state,
+    posted,
+    prepared,
+    reviewed,
+  };
+}
+test("only authenticated same-origin submissions with verified threads and head run", async () => {
+  const { worker, submit, state, prepared } = fixture();
+  expect(
+    (await agentRoutes({}).request("/jobs", { method: "POST" })).status
+  ).toBe(404);
+  for (const change of [
+    { Origin: "https://other.invalid" },
+    { "X-Pulldash-Key": "wrong" },
+  ])
+    expect(
+      (
+        await worker.app.request("/jobs", {
+          method: "POST",
+          headers: { ...headers, ...change },
+          body: JSON.stringify(group),
+        })
+      ).status
+    ).toBe(403);
+  expect(await (await worker.app.request("/enabled")).json()).toEqual({
+    enabled: false,
+  });
+  expect(await (await worker.app.request("/enabled" + query)).json()).toEqual({
+    enabled: true,
+  });
+  const stale = await submit({ ...group, head: fix });
+  expect(stale.status).toBe(409);
+  expect((await stale.json()).error).toContain("Head or baseline changed");
+  expect(
+    (await submit({ ...group, replies: [{ root: 1, reply: 4 }] })).status
+  ).toBe(409);
+  state.branch = "main";
+  expect((await submit()).status).toBe(409);
+  state.branch = "feature/test";
+  state.login = "spoof";
+  expect((await submit()).status).toBe(409);
+  expect(prepared).toEqual([]);
+});
+test("group and replay run once, then review only new changes, skipping a no-op", async () => {
+  const { worker, submit, status, state, posted, prepared, reviewed } =
+    fixture();
+  const preflight = async () =>
+    await (
+      await worker.app.request("/preflight" + query + "&roots=1,3", { headers })
+    ).json();
+  expect(await preflight()).toMatchObject({
+    baseline: null,
+    suggested: initial,
+  });
+  expect((await submit()).status).toBe(202);
+  await worker.settle();
+  expect((await submit()).status).toBe(200);
+  expect(prepared.length).toBe(1);
+  expect(JSON.parse(prepared[0])).toHaveLength(2);
+  expect(posted[0].body).toContain("/commit/" + fix);
+  expect((await status()).comments).toEqual(
+    ["Codex", "Codex", "Claude", "Claude"].map((provider, i) => ({
+      provider,
+      id: i + 100,
+    }))
+  );
+  expect((await preflight()).baseline).toBe(fix);
+  const second = { ...group, head: fix, replies: [{ root: 1, reply: 6 }] };
+  expect((await submit(second)).status).toBe(409);
+  state.tip = next;
+  expect((await submit({ ...second, baseline: fix })).status).toBe(202);
+  await worker.settle();
+  const { patch, ...summary } = await status();
+  expect(patch).toBe(fix + ".." + next);
+  expect(await status(true)).toEqual(summary);
+  expect((await status()).patch).toBe(patch);
+  expect(
+    (
+      await submit({
+        ...group,
+        head: next,
+        baseline: next,
+        replies: [{ root: 1, reply: 8 }],
+      })
+    ).status
+  ).toBe(202);
+  await worker.settle();
+  expect(reviewed).toEqual([initial + ".." + fix, fix + ".." + next]);
+  expect((await status()).comments).toEqual([{ id: 106, provider: "Codex" }]);
+});
+test("lost publication is reconciled after restart without another fix or duplicate", async () => {
+  const { worker, submit, status, state, posted, prepared, start, db } =
+    fixture();
+  state.lost = true;
+  await submit();
+  await worker.settle();
+  expect((await status()).status).toBe("failed");
+  db.run(
+    "UPDATE jobs SET state='running',data=json_set(data,'$.job.status','running')"
+  );
+  await start().settle();
+  expect((await status()).status).toBe("done");
+  expect(posted).toHaveLength(4);
+  expect(prepared).toHaveLength(1);
+});
+test("moved branch stops before push", async () => {
+  const { worker, submit, status, state, posted } = fixture();
+  state.stale = true;
+  await submit();
+  await worker.settle();
+  expect((await status()).error).toContain("PR moved");
+  expect(posted).toHaveLength(0);
+});
+test("resuming a failed publication requires the same authorized group", async () => {
+  const { worker, submit, status, state, posted, prepared } = fixture();
+  state.lost = true;
+  await submit();
+  await worker.settle();
+  expect((await status()).retryable).toBe(true);
+  expect(
+    (
+      await worker.app.request("/jobs", {
+        method: "POST",
+        headers: { ...headers, "X-Pulldash-Key": "wrong" },
+        body: JSON.stringify(group),
+      })
+    ).status
+  ).toBe(403);
+  expect(
+    (await submit({ ...group, replies: group.replies.slice(0, 1) })).status
+  ).toBe(409);
+  expect((await status()).status).toBe("failed");
+  await submit();
+  await worker.settle();
+  expect((await status()).status).toBe("done");
+  expect(posted).toHaveLength(4);
+  expect(prepared).toHaveLength(1);
+});

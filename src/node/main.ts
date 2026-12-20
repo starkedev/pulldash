@@ -1,3 +1,4 @@
+import { agentRoutes } from "./agent/jobs";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import api from "@/api/api";
@@ -15,6 +16,7 @@ const hostname = process.env.PULLDASH_HOST || process.env.HOST || "127.0.0.1";
 console.log("distDir", distDir);
 
 // API routes first
+app.route("/api/agent", agentRoutes());
 app.route("/", api);
 
 // Static files (serveStatic resolves root relative to cwd)
