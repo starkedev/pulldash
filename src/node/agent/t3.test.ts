@@ -1,65 +1,72 @@
+import type { WorkflowRequest as Request } from "../../../deploy/pulldash";
 import { test, expect } from "bun:test";
-import { readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { review, codex } from "./runner";
-import { session, ProviderPaused } from "./t3";
+import { session, ProviderPaused, workflowResult } from "./t3";
 
-function fakeCLI(fallbackRole?: "Codex" | "Claude") {
-  const calls: { args: string[]; input: string }[] = [];
-  let threadId = "",
-    providerInstanceId = "",
-    model = "",
-    latestRunId = 0;
-  async function command(args: string[], input: string) {
-    calls.push({ args, input });
-    const flag = (name: string) => args[args.indexOf(name) + 1];
-    if (args[1] === "show") {
-      expect(args).toEqual([
-        "thread",
-        "show",
-        threadId,
-        "--messages",
-        "0",
-        "--json",
-      ]);
-      return JSON.stringify({
+function fakeCLI() {
+  const calls: Request[] = [];
+  let latestRunId = 0;
+  const command = {
+    async show(threadId: string) {
+      const last = calls.at(-1)!;
+      return {
         thread: {
           threadId,
-          providerInstanceId,
-          model,
+          providerInstanceId: last.instanceId,
+          model: last.model,
           status: "completed",
           latestRunId: String(latestRunId),
           pendingRequestCount: 0,
         },
-      });
-    }
-    if (args[1] === "start") {
-      providerInstanceId = flag("--provider");
-      model = flag("--model");
-      threadId = providerInstanceId + "-thread";
-    } else expect(args.slice(0, 4)).toEqual(["thread", "send", threadId, "-"]);
-    const schema = JSON.parse(readFileSync(flag("--output-schema"), "utf8"));
-    const fix =
-      providerInstanceId === "codex" ||
-      (providerInstanceId === "antigravity" && fallbackRole === "Codex");
-    expect(schema.required).toEqual(
-      fix ? ["read", "edits", "summary"] : ["text"]
-    );
-    const output = fix
-      ? {
-          read: args[1] === "start" ? ["a.ts"] : [],
-          summary: "no fix needed",
-          edits: [],
-        }
-      : { text: "No new findings" };
-    return JSON.stringify({
-      threadId,
-      runId: String(++latestRunId),
-      status: "completed",
-      output,
-    });
-  }
+        error: "",
+      };
+    },
+    async turn(request: Request) {
+      calls.push(request);
+      return {
+        threadId: request.threadId ?? request.instanceId + "-thread",
+        runId: String(++latestRunId),
+        failed: false,
+        output:
+          request.role === "Codex"
+            ? {
+                read: request.threadId ? [] : ["a.ts"],
+                summary: "no fix needed",
+                edits: [],
+              }
+            : { text: "No new findings" },
+      };
+    },
+  };
   return { calls, command };
 }
+
+test("workflow journal binds a single local agent turn to the request and stage", () => {
+  using db = new Database(":memory:");
+  db.exec(`CREATE TABLE workflow_runs (run_id,workflow,version,idempotency_key,status,result_json);
+    CREATE TABLE workflow_steps (run_id,kind,name,environment_id,thread_id,turn_id,status,attempts);
+    INSERT INTO workflow_runs VALUES ('id','pulldash',1,'key','waiting',NULL);
+    INSERT INTO workflow_steps VALUES ('id','agent','Claude',NULL,'workflow:t','turn','running',1)`);
+  const read = () => workflowResult(db, "id", "key", "Claude");
+  expect(read()).toBeUndefined();
+  db.exec(`UPDATE workflow_runs SET status='completed', result_json='{"output":{"text":"ok"}}';
+    UPDATE workflow_steps SET status='completed'`);
+  expect(read()).toEqual({
+    threadId: "workflow:t",
+    runId: "turn",
+    failed: false,
+    output: { text: "ok" },
+  });
+  expect(() => workflowResult(db, "id", "other", "Claude")).toThrow();
+  expect(() => workflowResult(db, "id", "key", "Codex")).toThrow();
+  db.exec(`UPDATE workflow_runs SET result_json='{"failed":true}'`);
+  expect(read).toThrow();
+  db.exec("UPDATE workflow_steps SET status='failed'");
+  expect(read()?.failed).toBe(true);
+  db.exec("UPDATE workflow_steps SET attempts=2");
+  expect(read).toThrow();
+});
 
 test("one Codex thread handles file reads and Claude checks only the supplied range in a fresh thread", async () => {
   const { command, calls } = fakeCLI();
@@ -79,15 +86,13 @@ test("one Codex thread handles file reads and Claude checks only the supplied ra
     text: "No new findings",
     run: { provider: "Claude", threadId: "claudeAgent-thread", runId: "3" },
   });
-  const turns = calls.filter((c) => c.args[1] !== "show");
-  expect(turns.map((c) => c.args.slice(0, 4))).toEqual([
-    ["thread", "start", "dedicated", "-"],
-    ["thread", "send", "codex-thread", "-"],
-    ["thread", "start", "dedicated", "-"],
+  expect(calls.map((c) => [c.instanceId, c.threadId])).toEqual([
+    ["codex", undefined],
+    ["codex", "codex-thread"],
+    ["claudeAgent", undefined],
   ]);
-  expect(turns[2].input).toEndWith("concern\n\nIncremental diff:\n+new");
-  expect(turns[2].input).not.toContain("canary");
-  expect(turns[1].args.join(" ")).not.toContain("canary");
+  expect(calls[2].prompt).toEndWith("concern\n\nIncremental diff:\n+new");
+  expect(calls[2].prompt).not.toContain("canary");
   await expect(
     review(
       "x".repeat(300000),
@@ -107,23 +112,28 @@ test("unverified errors, stale or mismatched T3 results stop without fallback or
     "malformed",
   ]) {
     const { command, calls } = fakeCLI();
-    const ask = session("Claude", "dedicated", async (args, input) => {
-      const response = JSON.parse(await command(args, input));
-      if (failure === "limit") throw new Error("private error detail");
-      if (failure === "waiting") response.status = "waiting";
-      if (failure === "malformed") response.output = { text: 42 };
-      if (args[1] === "show") {
+    const ask = session("Claude", "dedicated", {
+      async turn(request) {
+        const response = await command.turn(request);
+        if (failure === "limit") throw new Error("private error detail");
+        if (failure === "malformed")
+          return { ...response, output: { text: 42 } };
+        return response;
+      },
+      async show(id) {
+        const response = await command.show(id);
+        if (failure === "waiting") response.thread.status = "waiting";
         if (failure === "wrongProvider")
           response.thread.providerInstanceId = "codex";
         if (failure === "laterRun") response.thread.latestRunId = "later";
         if (failure === "busy") response.thread.pendingRequestCount = 1;
-      }
-      return JSON.stringify(response);
+        return response;
+      },
     });
     const result = await review("concern", "patch", ask).catch((e) => e);
     expect(result).toBeInstanceOf(ProviderPaused);
     expect(result.message).not.toContain("private");
-    expect(calls.filter((c) => c.args[1] === "start")).toHaveLength(1);
+    expect(calls.filter((c) => !c.threadId)).toHaveLength(1);
   }
 });
 
@@ -132,39 +142,31 @@ function cappedCLI(
   message: string,
   secondaryCapped = false
 ) {
-  const { command, calls } = fakeCLI(role);
+  const { command, calls } = fakeCLI();
   let failed = "";
-  let fallback = false;
   return {
     calls,
-    async command(args: string[], input: string) {
-      const response = JSON.parse(await command(args, input));
-      if (args[1] === "show") {
+    command: {
+      async show(id: string) {
+        const response = await command.show(id);
         if (failed) {
           response.thread.status = "failed";
           response.error = failed;
         }
-        return JSON.stringify(response);
-      }
-      if (args.includes("antigravity")) fallback = true;
-      failed = fallback
-        ? secondaryCapped
-          ? "RESOURCE_EXHAUSTED"
-          : ""
-        : role === "Claude" || args[1] === "send"
-          ? message
-          : "";
-      if (failed)
-        return {
-          exitCode: 1 as const,
-          stdout: JSON.stringify({
-            ...response,
-            status: "failed",
-            error: "diagnostic",
-            output: undefined,
-          }),
-        };
-      return JSON.stringify(response);
+        return response;
+      },
+      async turn(request: Request) {
+        const response = await command.turn(request);
+        failed =
+          request.instanceId === "antigravity"
+            ? secondaryCapped
+              ? "RESOURCE_EXHAUSTED"
+              : ""
+            : role === "Claude" || request.threadId
+              ? message
+              : "";
+        return { ...response, failed: !!failed };
+      },
     },
   };
 }
@@ -178,11 +180,11 @@ test("a verified Codex cap during file reads restarts agy with the whole batch a
   await propose("queue");
   const result = await propose("contents", () => "queue paths contents");
   expect(result.run.provider).toBe("agy");
-  const fallback = calls.find((c) => c.args.includes("antigravity"))!;
-  expect(fallback.args).toContain("gemini-4-neon");
-  expect(fallback.input).toEndWith("queue paths contents");
+  const fallback = calls.find((c) => c.instanceId === "antigravity")!;
+  expect(fallback.model).toBe("gemini-4-neon");
+  expect(fallback.prompt).toEndWith("queue paths contents");
   expect((await propose("more files")).run.threadId).toBe(result.run.threadId);
-  expect(calls.filter((c) => c.args[1] === "start")).toHaveLength(2);
+  expect(calls.filter((c) => !c.threadId)).toHaveLength(2);
 });
 
 test("Claude's verified cap preserves the review range, other failures pause, and agy never falls back again", async () => {
@@ -195,9 +197,9 @@ test("Claude's verified cap preserves the review range, other failures pause, an
     const { command, calls } = cappedCLI("Claude", message, second);
     const ask = session("Claude", "dedicated", command);
     const result = await review("finding", "+delta", ask).catch((e) => e);
-    const starts = calls.filter((c) => c.args[1] === "start");
+    const starts = calls.filter((c) => !c.threadId);
     expect(starts).toHaveLength(expected === "Claude" ? 1 : 2);
-    if (starts.length === 2) expect(starts[1].input).toBe(starts[0].input);
+    if (starts.length === 2) expect(starts[1].prompt).toBe(starts[0].prompt);
     if (expected === "agy") expect(result.run.provider).toBe("agy");
     else {
       expect(result).toBeInstanceOf(ProviderPaused);
