@@ -52,6 +52,20 @@ test.if(!!process.env.PULLDASH_CANARY_IMAGE)(
  echo changed > tracked`
       );
       expect(await readFile(join(source, "tracked"), "utf8")).toBe("ok");
+      // Exercise the bounded stdin/stdout channel with a WebM header fixture.
+      const video = Buffer.alloc(80);
+      video.writeUInt32BE(0x1a45dfa3);
+      video.write("webm", 24);
+      const steps = '[["open","/"]]';
+      const profile = {
+        image,
+        command: "true",
+        record: `test "$(cat)" = '${steps}' && printf '%s' '${video.toString("base64")}'`,
+      };
+      expect(await recordApp(source, profile, steps)).toEqual({ video });
+      expect(
+        await recordApp(source, { ...profile, record: "cat" }, steps)
+      ).toMatchObject({ error: expect.stringContaining("WebM") });
       await expect(runTests(source, image, "exit 41")).rejects.toThrow(
         "podman run failed"
       );
