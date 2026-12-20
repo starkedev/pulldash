@@ -1,3 +1,4 @@
+import { AgentBadge, QueueButton, useAgentQueue } from "./agent-review";
 import React, {
   useState,
   useEffect,
@@ -780,16 +781,14 @@ export const PROverview = memo(function PROverview() {
   // Thread actions (reply, resolve, unresolve)
   const handleReplyToThread = useCallback(
     async (threadId: string, commentId: number, body: string) => {
-      try {
-        await github.createPRComment(owner, repo, pr.number, body, {
-          reply_to_id: commentId,
-        });
-        // Refresh threads to show new comment
-        const result = await github.getReviewThreads(owner, repo, pr.number);
-        store.setReviewThreads(result.threads);
-      } catch (error) {
-        console.error("Failed to reply to thread:", error);
-      }
+      const reply = await github.createPRComment(owner, repo, pr.number, body, {
+        reply_to_id: commentId,
+      });
+      void github
+        .getReviewThreads(owner, repo, pr.number)
+        .then((result) => store.setReviewThreads(result.threads))
+        .catch(console.error);
+      return reply.id;
     },
     [github, owner, repo, pr.number, store]
   );
@@ -2593,7 +2592,7 @@ function ReviewThreadBox({
     threadId: string,
     commentId: number,
     body: string
-  ) => Promise<void>;
+  ) => Promise<number>;
   onResolve?: (threadId: string) => Promise<void>;
   onUnresolve?: (threadId: string) => Promise<void>;
   canWrite?: boolean;
@@ -2670,6 +2669,8 @@ function ReviewThreadBox({
     };
   }, [parsedDiff, firstComment]);
 
+  const queue = useAgentQueue(firstComment?.databaseId);
+  const [replyError, setReplyError] = useState(false);
   // Early return after all hooks
   if (comments.length === 0 || !firstComment) return null;
 
@@ -2697,14 +2698,21 @@ function ReviewThreadBox({
     );
   }
 
-  const handleSubmitReply = async () => {
+  const handleSubmitReply = async (enqueue = false) => {
     if (!onReply || submitting || !replyText.trim()) return;
     setSubmitting(true);
     try {
-      const lastComment = comments[comments.length - 1];
-      await onReply(thread.id, lastComment.databaseId, replyText.trim());
+      setReplyError(false);
+      const id = await onReply(
+        thread.id,
+        firstComment.databaseId,
+        replyText.trim()
+      );
+      if (enqueue) queue?.(id);
       setReplyText("");
       setShowReplyBox(false);
+    } catch {
+      setReplyError(true);
     } finally {
       setSubmitting(false);
     }
@@ -2828,6 +2836,7 @@ function ReviewThreadBox({
                   </UserHoverCard>
                 </>
               )}
+              <AgentBadge id={comment.databaseId} />
               <span className="text-muted-foreground">
                 {getTimeAgo(new Date(comment.createdAt))}
               </span>
@@ -2881,7 +2890,7 @@ function ReviewThreadBox({
                   />
                 </div>
               </div>
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap gap-2 items-center justify-between">
                 <div className="flex items-center gap-2">
                   {canResolveThread && !thread.isResolved && (
                     <button
@@ -2918,7 +2927,7 @@ function ReviewThreadBox({
                     </button>
                   )}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     onClick={() => {
                       setShowReplyBox(false);
@@ -2928,8 +2937,19 @@ function ReviewThreadBox({
                   >
                     Cancel
                   </button>
+                  {replyError && (
+                    <span role="alert">
+                      Could not confirm reply. Check GitHub before retrying.
+                    </span>
+                  )}
+                  {queue && (
+                    <QueueButton
+                      onClick={() => handleSubmitReply(true)}
+                      disabled={!replyText.trim() || submitting}
+                    />
+                  )}
                   <button
-                    onClick={handleSubmitReply}
+                    onClick={() => handleSubmitReply()}
                     disabled={!replyText.trim() || submitting}
                     className="flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-md bg-green-600 text-white hover:bg-green-700 transition-colors disabled:opacity-50"
                   >

@@ -310,3 +310,16 @@ test("parseHtmlToNodes keeps <details> wrapper when extra prose accompanies an h
     )
   ).toBe(true);
 });
+
+test("comment HTML keeps disclosure tables without active content on either rendering path", () => {
+  const body =
+    '<details><summary>Test results</summary><table><tbody><tr><td>Passed</td></tr></tbody></table><script>alert(1)</script><iframe src="https://example.com"></iframe><a href="javascript:alert(2)" onclick="alert(3)">More</a></details>';
+  for (const html of [undefined, body]) {
+    const output = renderWithProviders(<Markdown html={html}>{body}</Markdown>);
+    expect(output).toContain("<details>");
+    expect(output).toContain("<summary>Test results</summary>");
+    expect(output).toContain("<table>");
+    expect(output).toContain("<td>Passed</td>");
+    expect(output).not.toMatch(/<script|<iframe|javascript:|onclick=/i);
+  }
+});
