@@ -51,6 +51,7 @@ function fixture() {
     stale: false,
     paused: "",
     pushes: 0,
+    oldHeadReads: 0,
     fallback: false,
     reuseThread: false,
     loseReview: false,
@@ -115,18 +116,21 @@ function fixture() {
       0,
       [initial, fix, next].indexOf(state.head) + 1
     );
-    if (path.endsWith("/1"))
+    if (path.endsWith("/1")) {
+      const lagging = state.pushes > 0 && state.oldHeadReads > 0;
+      if (lagging) state.oldHeadReads--;
       return Response.json({
         state: "open",
         user: { login: config.author },
         head: {
-          sha: state.head,
+          sha: lagging ? initial : state.head,
           ref: state.branch,
           repo: { full_name: config.repo, default_branch: "main" },
         },
         base: { ref: "main" },
         commits: commits.length,
       });
+    }
     if (path.endsWith("/commits"))
       return Response.json(commits.map((sha) => ({ sha })));
     if (path.endsWith("/comments"))
@@ -162,7 +166,7 @@ function fixture() {
     }
     throw Error(path);
   }
-  const start = () => createWorker(config, db, runner, send);
+  const start = () => createWorker(config, db, runner, send, async () => {});
   const worker = start();
   const app = new Hono().route("/api/agent", worker.app);
   const submit = (data: typeof group & { pauseId?: string } = group) =>
@@ -440,4 +444,17 @@ test("a pre-T3 publication without a run record cannot replay an uncertain push"
   await worker.settle();
   expect(state.pushes).toBe(1);
   expect(posted).toHaveLength(1);
+});
+
+test("a lagging PR head after a successful push does not repeat the fix", async () => {
+  for (const reads of [2, 100]) {
+    const { state, worker, submit, status, prepared, posted } = fixture();
+    state.oldHeadReads = reads;
+    await submit();
+    await worker.settle();
+    expect((await status()).status).toBe(reads === 2 ? "done" : "failed");
+    expect(state.pushes).toBe(1);
+    expect(prepared).toHaveLength(1);
+    expect(posted).toHaveLength(reads === 2 ? 4 : 0);
+  }
 });

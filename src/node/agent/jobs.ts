@@ -290,7 +290,8 @@ export function createWorker(
   config: Config,
   db: Database,
   runner: Runner,
-  send: (url: string, init: RequestInit) => Promise<Response> = fetch
+  send: (url: string, init: RequestInit) => Promise<Response> = fetch,
+  wait: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms)
 ) {
   const gh = github(config, send);
   const store = history(db, config.repo);
@@ -301,8 +302,18 @@ export function createWorker(
       j.stage = stage;
       store.save(record);
     }
-    async function verify(expected: string) {
-      const current = await gh.pull(j.pr);
+    async function verify(expected: string, justPushed = false) {
+      let current = await gh.pull(j.pr);
+      // GitHub can briefly serve the old PR head after accepting a Git push.
+      // Only re-read that exact predecessor, never retry the write.
+      if (justPushed) {
+        for (const delay of [250, 500, 1000, 2000]) {
+          if (current.branch !== record.branch || current.head !== j.head)
+            break;
+          await wait(delay);
+          current = await gh.pull(j.pr);
+        }
+      }
       check(
         current.branch === record.branch && current.head === expected,
         "PR moved. Check the branch before submitting again."
@@ -391,7 +402,7 @@ export function createWorker(
         j.tip && record.summary && j.fixRun,
         "Interrupted before push. Inspect and start a new group."
       );
-      await verify(j.tip);
+      await verify(j.tip, !resuming && j.tip !== j.head);
       const link =
         j.tip !== j.head
           ? "Fixed in [" +
