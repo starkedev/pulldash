@@ -7,8 +7,6 @@
 import { isOrgSlug } from "./allowed-orgs";
 
 export const PULLDASH_MEDIA_SCHEME = "pulldash-media://" as const;
-export const PULLDASH_CLEANUP_HEADER = "X-Pulldash-Action" as const;
-export const PULLDASH_CLEANUP_ACTION = "cleanup-pr-media" as const;
 
 export const MEDIA_EXTENSIONS = [
   "png",

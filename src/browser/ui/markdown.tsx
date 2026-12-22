@@ -4,6 +4,7 @@ import {
   useCallback,
   useRef,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useId,
   createContext,
@@ -51,15 +52,22 @@ import {
   extractHtmlPreviewBlocks,
   extractHtmlPreviewSegments,
   extractMediaRefs,
+  HTML_PREVIEW_READY_EVENT,
   HTML_PREVIEW_RESIZE_EVENT,
   HTML_PREVIEW_SANDBOX,
   HTML_PREVIEW_THEME_EVENT,
   isHtmlPreviewLang,
   parsePreviewTitleFromMeta,
+  previewMediaItems,
   rewriteMediaRefs,
   type ExtractedHtmlPreviewBlock,
   type PreviewTheme,
 } from "../lib/html-preview";
+import {
+  createPreviewMediaLoader,
+  createPreviewMediaSender,
+  NO_PREVIEW_MEDIA,
+} from "../lib/preview-media";
 
 interface MarkdownProps {
   children: string;
@@ -335,12 +343,6 @@ function useResolvedTheme(): PreviewTheme {
   return theme;
 }
 
-interface ResolvedMediaState {
-  key: string;
-  resolved: Map<string, string>;
-  failed: Set<string>;
-}
-
 export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
   html,
   title,
@@ -363,125 +365,75 @@ export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
   const [showSource, setShowSource] = useState(false);
 
   const mediaIds = useMemo(() => extractMediaRefs(html), [html]);
-  const mediaKey = useMemo(() => mediaIds.join(","), [mediaIds]);
-  const [mediaState, setMediaState] = useState<ResolvedMediaState | null>(null);
+  const mediaKey = mediaIds.join(",");
+  const [media, setMedia] = useState(NO_PREVIEW_MEDIA);
+  const [mediaSender] = useState(createPreviewMediaSender);
+  const mediaLoaderRef = useRef<ReturnType<
+    typeof createPreviewMediaLoader
+  > | null>(null);
 
-  // Fetch self-hosted `pulldash-media://` assets from the parent window (which
-  // carries same-origin auth cookies) and inject ephemeral `blob:` URLs into the
-  // strictly sandboxed iframe without adding `allow-same-origin`.
   useEffect(() => {
-    if (mediaIds.length === 0) {
-      setMediaState(null);
-      return;
-    }
-    if (
-      typeof fetch !== "function" ||
-      typeof URL?.createObjectURL !== "function"
-    ) {
-      return;
-    }
+    const loader = createPreviewMediaLoader(setMedia);
+    mediaLoaderRef.current = loader;
+    return () => loader.dispose();
+  }, []);
 
-    let cancelled = false;
-    const controller = new AbortController();
-    const createdUrls: string[] = [];
+  // Keyed on the referenced IDs, not `html`: editing text keeps loaded media
+  useEffect(() => {
+    mediaLoaderRef.current?.sync(mediaKey ? mediaKey.split(",") : []);
+  }, [mediaKey]);
 
-    (async () => {
-      const resolved = new Map<string, string>();
-      const failed = new Set<string>();
-
-      await Promise.allSettled(
-        mediaIds.map(async (id) => {
-          try {
-            const res = await fetch(`/api/media/${id}`, {
-              signal: controller.signal,
-            });
-            if (!res.ok) {
-              failed.add(id);
-              return;
-            }
-            const blob = await res.blob();
-            if (cancelled) return;
-            const blobUrl = URL.createObjectURL(blob);
-            createdUrls.push(blobUrl);
-            resolved.set(id, blobUrl);
-          } catch {
-            if (!cancelled) {
-              failed.add(id);
-            }
-          }
-        })
-      );
-
-      if (cancelled) {
-        for (const url of createdUrls) {
-          URL.revokeObjectURL(url);
-        }
-        return;
-      }
-
-      setMediaState({ key: mediaKey, resolved, failed });
-    })();
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-      for (const url of createdUrls) {
-        URL.revokeObjectURL(url);
-      }
-    };
-  }, [mediaKey, mediaIds]);
-
-  const mediaReady = mediaIds.length === 0 || mediaState?.key === mediaKey;
-  const mediaLoading = mediaIds.length > 0 && !mediaReady;
-  const failedCount = mediaReady ? (mediaState?.failed.size ?? 0) : 0;
-
-  const resolvedHtml = useMemo(() => {
-    if (mediaIds.length === 0) return html;
-    const resolved =
-      mediaState?.key === mediaKey
-        ? mediaState.resolved
-        : new Map<string, string>();
-    const failed = mediaState?.key === mediaKey ? mediaState.failed : undefined;
-    return rewriteMediaRefs(html, resolved, {
-      failed,
-      loading: mediaLoading,
-      unavailableLabel: prMerged
-        ? "Media cleaned up after merge"
-        : "Media unavailable",
-    });
-  }, [html, mediaIds.length, mediaKey, mediaLoading, mediaState, prMerged]);
+  const mediaLoading = mediaIds.some(
+    (id) => !media.resolved.has(id) && !media.failed.has(id)
+  );
+  const mediaFailed = mediaIds.some((id) => media.failed.has(id));
 
   const srcDoc = useMemo(
     () =>
-      buildHtmlPreviewSrcDoc(resolvedHtml, {
+      buildHtmlPreviewSrcDoc(rewriteMediaRefs(html), {
         frameId,
         theme: initialThemeRef.current,
       }),
-    [resolvedHtml, frameId]
+    [html, frameId]
   );
 
-  // Listen for height resize messages strictly from this iframe instance
-  useEffect(() => {
+  // Layout effects, so both run before the new document can say it is ready
+  useLayoutEffect(() => mediaSender.disconnect, [mediaSender, srcDoc]);
+  useLayoutEffect(() => {
+    mediaSender.update(
+      previewMediaItems(
+        mediaIds,
+        media,
+        prMerged ? "Media cleaned up after merge" : "Media unavailable"
+      )
+    );
+  }, [mediaSender, mediaIds, media, prMerged]);
+
+  // Listen for ready and height resize messages strictly from this iframe
+  // instance. A document says it is ready only once, so this must be listening
+  // before it can load: a layout effect.
+  useLayoutEffect(() => {
     if (typeof window === "undefined") return;
 
     const handleMessage = (event: MessageEvent) => {
       if (event.source !== iframeRef.current?.contentWindow) return;
       const data = event.data;
-      if (
-        !data ||
-        typeof data !== "object" ||
-        data.type !== HTML_PREVIEW_RESIZE_EVENT ||
-        data.frameId !== frameId ||
-        typeof data.height !== "number"
-      ) {
+      if (!data || typeof data !== "object" || data.frameId !== frameId) {
         return;
       }
-      setHeight(clampPreviewHeight(data.height));
+      if (data.type === HTML_PREVIEW_READY_EVENT && event.ports.length === 1) {
+        mediaSender.connect(event.ports[0]);
+      } else if (
+        data.type === HTML_PREVIEW_RESIZE_EVENT &&
+        typeof data.height === "number"
+      ) {
+        setHeight(clampPreviewHeight(data.height));
+      }
     };
 
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [frameId]);
+  }, [frameId, mediaSender]);
 
   // Sync theme changes live without reloading iframe state. Collapsing or
   // viewing source unmounts the iframe, which reloads with the initial theme;
@@ -534,7 +486,7 @@ export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
               loading media…
             </span>
           )}
-          {failedCount > 0 && (
+          {mediaFailed && (
             <span className="px-1.5 py-0.5 text-[10px] font-normal rounded border border-border text-muted-foreground shrink-0">
               {prMerged ? "media cleaned up" : "media unavailable"}
             </span>

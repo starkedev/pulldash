@@ -3,6 +3,7 @@ import {
   extractHtmlPreviewSegments,
   extractHtmlPreviewBlocks,
   extractMediaRefs,
+  previewMediaItems,
   rewriteMediaRefs,
   parsePreviewTitleFromMeta,
   buildHtmlPreviewSrcDoc,
@@ -13,6 +14,7 @@ import {
   HTML_PREVIEW_MAX_HEIGHT,
   HTML_PREVIEW_RESIZE_EVENT,
   HTML_PREVIEW_THEME_EVENT,
+  HTML_PREVIEW_READY_EVENT,
 } from "./html-preview";
 
 test("extractHtmlPreviewSegments returns plain markdown unchanged when no preview blocks exist", () => {
@@ -268,8 +270,15 @@ test("clampPreviewHeight clamps non-finite, small, and huge values", () => {
   expect(clampPreviewHeight(999999)).toBe(HTML_PREVIEW_MAX_HEIGHT);
 });
 
+interface FakeElement {
+  tagName: string;
+  attributes: Array<{ name: string; value: string }>;
+  textContent?: string;
+  parentNode?: unknown;
+}
+
 /** Run the real bridge script against stub window/document objects. */
-function runBridge(contentHeight: number) {
+function runBridge(contentHeight: number, elements: FakeElement[] = []) {
   const srcDoc = buildHtmlPreviewSrcDoc("<p>x</p>", {
     frameId: "f",
     theme: "dark",
@@ -277,7 +286,22 @@ function runBridge(contentHeight: number) {
   const script = srcDoc.match(
     /<script data-pulldash-bridge>([\s\S]*?)<\/script>/
   )![1];
-  const parent = { postMessage() {} };
+  const posted: Array<{ data: { type: string }; ports: unknown[] }> = [];
+  const parent = {
+    postMessage(
+      data: { type: string },
+      _origin: string,
+      ports: unknown[] = []
+    ) {
+      posted.push({ data, ports });
+    },
+  };
+  const channel = {
+    port1: { onmessage: (_event: { data: unknown }) => {} },
+    port2: {},
+  };
+  const revoked: string[] = [];
+  let urls = 0;
   let onMessage: (event: unknown) => void = () => {};
   const attrs: Record<string, string> = {};
   const body = {
@@ -295,20 +319,53 @@ function runBridge(contentHeight: number) {
   const document = {
     body,
     getElementById: () => null,
+    querySelectorAll: () => elements,
     documentElement: {
       setAttribute: (k: string, v: string) => (attrs[k] = v),
       classList: { toggle() {} },
     },
   };
+  let onMutation: (records: unknown[]) => void = () => {};
+  class FakeMutationObserver {
+    constructor(fn: (records: unknown[]) => void) {
+      onMutation = fn;
+    }
+    observe() {}
+  }
   new Function(
     "window",
     "document",
     "requestAnimationFrame",
     "ResizeObserver",
     "MutationObserver",
+    "MessageChannel",
+    "URL",
     script
-  )(window, document, () => {}, undefined, undefined);
-  return { parent, attrs, body, sendMessage: (e: unknown) => onMessage(e) };
+  )(
+    window,
+    document,
+    () => {},
+    undefined,
+    FakeMutationObserver,
+    function () {
+      return channel;
+    },
+    {
+      createObjectURL: () => `blob:null/${++urls}`,
+      revokeObjectURL: (url: string) => revoked.push(url),
+    }
+  );
+  return {
+    parent,
+    attrs,
+    body,
+    sendMessage: (e: unknown) => onMessage(e),
+    mutate: (records: unknown[]) => onMutation(records),
+    posted,
+    channel,
+    revoked,
+    sendMedia: (data: unknown) => channel.port1.onmessage({ data }),
+  };
 }
 
 test("a preview scrolls inside the frame only once it is taller than the height cap", () => {
@@ -393,30 +450,125 @@ test("extractMediaRefs returns unique validated IDs and ignores traversal or dis
   expect(extractMediaRefs(html)).toEqual([imgId, vidId]);
 });
 
-test("rewriteMediaRefs substitutes resolved blob URLs and renders placeholders for cleaned-up media", () => {
-  const imgId = `${"1".repeat(64)}.png`;
-  const missingImgId = `${"2".repeat(64)}.webp`;
-  const missingVidId = `${"3".repeat(64)}.mp4`;
-  const html = [
-    `<img src="pulldash-media://${imgId}" />`,
-    `<img src="pulldash-media://${missingImgId}" />`,
-    `<video src="pulldash-media://${missingVidId}"></video>`,
-  ].join("\n");
+test("previewMediaItems covers only referenced media that has settled, with a label for cleaned-up images", () => {
+  const [img, goneImg, goneVid, loading, unreferenced] = [
+    `${"1".repeat(64)}.png`,
+    `${"2".repeat(64)}.webp`,
+    `${"3".repeat(64)}.mp4`,
+    `${"4".repeat(64)}.png`,
+    `${"5".repeat(64)}.png`,
+  ];
+  const ref = (id: string) => `pulldash-media://${id}`;
+  const blob = new Blob(["png"]);
 
-  const rewritten = rewriteMediaRefs(
-    html,
-    new Map([[imgId, "blob:https://pulldash.example/resolved-1"]]),
+  expect(rewriteMediaRefs(`<img src="${ref(img)}">`)).toBe(
+    `<img src="${rewriteMediaRefs(ref(img))}">`
+  );
+  expect(rewriteMediaRefs(ref(img))).not.toContain("pulldash-media://");
+
+  const items = previewMediaItems(
+    [img, goneImg, goneVid, loading],
     {
-      failed: new Set([missingImgId, missingVidId]),
-      unavailableLabel: "Media cleaned up after merge",
-    }
+      resolved: new Map([
+        [img, blob],
+        [unreferenced, new Blob()],
+      ]),
+      failed: new Set([goneImg, goneVid]),
+    },
+    "Media cleaned up after merge"
   );
+  expect(items.map((i) => i.placeholder)).toEqual(
+    [img, goneImg, goneVid].map((id) => rewriteMediaRefs(ref(id)))
+  );
+  expect(items[0].media).toBe(blob);
+  expect(items[1].media).toStartWith("data:image/svg+xml;charset=utf-8,");
+  expect(items[1].media).toContain("Media%20cleaned%20up%20after%20merge");
+  expect(items[2].media).toBe("");
+});
 
-  expect(rewritten).toContain(
-    '<img src="blob:https://pulldash.example/resolved-1" />'
-  );
-  expect(rewritten).toContain("data:image/svg+xml;charset=utf-8,");
-  expect(rewritten).toContain("Media%20cleaned%20up%20after%20merge");
-  expect(rewritten).toContain('<video src=""></video>');
-  expect(rewritten).not.toContain("pulldash-media://");
+test("settled media is swapped into the live document, touching only elements still waiting for it", () => {
+  const pending = (c: string, ext = "png") =>
+    rewriteMediaRefs(`pulldash-media://${c.repeat(64)}.${ext}`);
+
+  // Record writes: setting `src` again, even to the same value, reloads media
+  const writes: string[] = [];
+  const element = (tagName: string, initial: string) => {
+    let value = initial;
+    const attribute = {
+      name: "src",
+      get value() {
+        return value;
+      },
+      set value(next: string) {
+        writes.push(next);
+        value = next;
+      },
+    };
+    return { tagName, attributes: [attribute] };
+  };
+  const src = (el: FakeElement) => el.attributes[0].value;
+  const first = element("IMG", pending("1"));
+  const second = element("IMG", pending("2"));
+  const cleanedUp = element("IMG", pending("3"));
+  let loads = 0;
+  const source = {
+    ...element("SOURCE", pending("4", "webm")),
+    parentNode: { readyState: 0, load: () => loads++ },
+  };
+  const style = {
+    tagName: "STYLE",
+    attributes: [],
+    textContent: `.a{background:url(${pending("1")})}`,
+  };
+  const bridge = runBridge(300, [first, second, cleanedUp, source, style]);
+  const { sendMedia, posted, channel } = bridge;
+
+  // Only the parent is given the port that media comes in on, and a message to
+  // the window can't deliver any
+  const ready = posted.filter((p) => p.data.type === HTML_PREVIEW_READY_EVENT);
+  expect(ready).toHaveLength(1);
+  expect(ready[0].ports).toEqual([channel.port2]);
+  const image = { placeholder: pending("1"), media: new Blob(["png"]) };
+  bridge.sendMessage({ source: bridge.parent, data: [image] });
+
+  // Malformed messages are ignored
+  for (const bad of [
+    null,
+    "x",
+    [null],
+    [{ placeholder: 1, media: "x" }],
+    [{ placeholder: "data:image", media: "x" }],
+    [{ placeholder: pending("1"), media: { evil: true } }],
+  ]) {
+    sendMedia(bad);
+  }
+  expect(writes).toEqual([]);
+
+  sendMedia([image]);
+  expect(writes).toEqual(["blob:null/1"]);
+  expect(style.textContent).toBe(".a{background:url(blob:null/1)}");
+
+  // Later items leave the one already showing untouched
+  sendMedia([
+    { placeholder: pending("2"), media: new Blob(["png"]) },
+    { placeholder: pending("3"), media: "data:gone" },
+    { placeholder: pending("4", "webm"), media: new Blob(["webm"]) },
+  ]);
+  expect(writes).toHaveLength(4);
+  expect(src(second)).toBe("blob:null/2");
+  expect(src(cleanedUp)).toBe("data:gone");
+  expect(src(source)).toBe("blob:null/3");
+  expect(loads).toBe(1);
+
+  // A page script that shows another image later gets the loaded media
+  const swapped = element("IMG", pending("2"));
+  bridge.mutate([{ type: "attributes", target: swapped }]);
+  expect(src(swapped)).toBe("blob:null/2");
+  expect(bridge.revoked).toEqual([]);
+
+  // Replacing an item swaps its URL in place, then frees the old one
+  sendMedia([image]);
+  expect(src(first)).toBe("blob:null/4");
+  expect(src(second)).toBe("blob:null/2");
+  expect(bridge.revoked).toEqual(["blob:null/1"]);
 });

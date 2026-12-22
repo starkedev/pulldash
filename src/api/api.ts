@@ -46,9 +46,7 @@ export function createApi(options?: CreateApiOptions) {
     .get("/health", (c) => c.json({ ok: true }))
 
     // Runtime configuration for self-hosted deployments (non-secret)
-    .get("/config", (c) =>
-      c.json({ allowedOrgs, mediaEnabled: mediaStore !== null })
-    )
+    .get("/config", (c) => c.json({ allowedOrgs }))
 
     // Device Authorization - Step 1: Request device code
     // Proxies to GitHub since their endpoint doesn't support CORS

@@ -8,19 +8,21 @@
 //
 // Deletion is reference-counted across PR manifests: cleaning up a merged PR
 // removes its manifest and unlinks only blobs no longer referenced by any
-// other PR manifest.
+// other PR manifest. If any manifest can't be read, nothing is deleted.
 
 import { createHash, randomBytes } from "crypto";
 import {
+  lstat,
   mkdir,
   readdir,
   readFile,
   rename,
   stat,
   unlink,
+  utimes,
   writeFile,
 } from "fs/promises";
-import { join, resolve, sep } from "path";
+import { basename, join, resolve, sep } from "path";
 import { isOrgSlug } from "./allowed-orgs";
 import {
   formatMediaRef,
@@ -70,10 +72,14 @@ export interface PrMediaManifest {
 }
 
 export class MediaError extends Error {
-  readonly status: 400 | 413 | 415;
+  readonly status: 400 | 413 | 415 | 500;
 
-  constructor(status: 400 | 413 | 415, message: string) {
-    super(message);
+  constructor(
+    status: 400 | 413 | 415 | 500,
+    message: string,
+    options?: ErrorOptions
+  ) {
+    super(message, options);
     this.name = "MediaError";
     this.status = status;
   }
@@ -267,6 +273,10 @@ function isEnoent(err: unknown): boolean {
   );
 }
 
+function referencedIds(manifests: Iterable<PrMediaManifest>): Set<string> {
+  return new Set(Array.from(manifests).flatMap((m) => m.items));
+}
+
 export class MediaStore {
   readonly config: MediaConfig;
   private readonly blobsDir: string;
@@ -334,60 +344,62 @@ export class MediaStore {
     }
   }
 
+  /**
+   * Read one manifest, or null when it doesn't exist. Any other failure throws:
+   * treating an unreadable or corrupt manifest as empty would let cleanup
+   * delete blobs it still references.
+   */
   private async readManifestFile(
     filePath: string
   ): Promise<PrMediaManifest | null> {
+    let reason: unknown = "invalid contents";
     try {
-      const raw = await readFile(filePath, "utf-8");
-      const parsed = JSON.parse(raw) as Partial<PrMediaManifest>;
+      const parsed = JSON.parse(
+        await readFile(filePath, "utf-8")
+      ) as Partial<PrMediaManifest> | null;
       if (
-        !parsed ||
-        typeof parsed !== "object" ||
-        typeof parsed.owner !== "string" ||
-        typeof parsed.repo !== "string" ||
-        typeof parsed.pr !== "number" ||
-        typeof parsed.updatedAt !== "number" ||
-        !Array.isArray(parsed.items)
+        parsed &&
+        typeof parsed.owner === "string" &&
+        typeof parsed.repo === "string" &&
+        typeof parsed.pr === "number" &&
+        typeof parsed.updatedAt === "number" &&
+        Array.isArray(parsed.items) &&
+        parsed.items.every(isMediaId)
       ) {
-        return null;
+        return parsed as PrMediaManifest;
       }
-      return {
-        owner: parsed.owner,
-        repo: parsed.repo,
-        pr: parsed.pr,
-        updatedAt: parsed.updatedAt,
-        items: parsed.items.filter(isMediaId),
-      };
     } catch (err) {
       if (isEnoent(err)) return null;
-      return null;
+      reason = err;
     }
+    throw new MediaError(
+      500,
+      `Cannot read media manifest ${basename(filePath)}; nothing was changed`,
+      { cause: reason }
+    );
   }
 
-  private async collectReferencedIds(): Promise<Set<string>> {
-    const referenced = new Set<string>();
-    let entries: string[];
+  /** Every PR manifest by path. Throws if any of them can't be read. */
+  private async readManifests(): Promise<Map<string, PrMediaManifest>> {
+    const manifests = new Map<string, PrMediaManifest>();
+    for (const name of await readdir(this.prsDir)) {
+      if (!name.endsWith(".json") || name.startsWith(".")) continue;
+      const path = assertPathWithin(this.prsDir, join(this.prsDir, name));
+      const manifest = await this.readManifestFile(path);
+      if (manifest) manifests.set(path, manifest);
+    }
+    return manifests;
+  }
+
+  /** Unlink a file in the store. False when it was already gone. */
+  private async unlinkIfPresent(path: string): Promise<boolean> {
     try {
-      entries = await readdir(this.prsDir);
+      await unlink(path);
+      return true;
     } catch (err) {
-      if (isEnoent(err)) return referenced;
+      if (isEnoent(err)) return false;
       throw err;
     }
-
-    for (const name of entries) {
-      if (!name.endsWith(".json") || name.startsWith(".")) continue;
-      const manifestPath = assertPathWithin(
-        this.prsDir,
-        join(this.prsDir, name)
-      );
-      const manifest = await this.readManifestFile(manifestPath);
-      if (!manifest) continue;
-      for (const id of manifest.items) {
-        referenced.add(id);
-      }
-    }
-
-    return referenced;
   }
 
   /**
@@ -428,21 +440,20 @@ export class MediaStore {
     await this.withLock(async () => {
       await this.ensureDirs();
 
+      const manifestPath = this.prManifestPath(owner, repo, pr);
+      const existing = await this.readManifestFile(manifestPath);
+
+      // Renew an existing blob's age, so no sweep takes it for an abandoned
+      // one before the manifest below references it.
       const targetBlobPath = this.blobPath(id);
-      let blobExists = false;
+      const uploadedAt = new Date(this.now());
       try {
-        await stat(targetBlobPath);
-        blobExists = true;
+        await utimes(targetBlobPath, uploadedAt, uploadedAt);
       } catch (err) {
         if (!isEnoent(err)) throw err;
-      }
-
-      if (!blobExists) {
         await this.writeAtomic(targetBlobPath, bytes);
       }
 
-      const manifestPath = this.prManifestPath(owner, repo, pr);
-      const existing = await this.readManifestFile(manifestPath);
       const items = new Set<string>(existing?.items ?? []);
       items.add(id);
 
@@ -458,7 +469,12 @@ export class MediaStore {
         JSON.stringify(nextManifest, null, 2)
       );
 
-      await this.sweepExpiredUnlocked(this.now());
+      // The media is stored: a failed sweep must not fail the upload
+      try {
+        await this.sweepExpiredUnlocked(this.now());
+      } catch (err) {
+        console.error("Media TTL sweep failed:", err);
+      }
     });
 
     return {
@@ -498,7 +514,8 @@ export class MediaStore {
 
   /**
    * Remove a PR's media manifest and delete any blobs that are no longer
-   * referenced by any remaining PR manifest.
+   * referenced by any remaining PR manifest. Deletes nothing, and throws, when
+   * the remaining references can't be established.
    */
   async deletePrMedia(
     owner: string,
@@ -513,33 +530,28 @@ export class MediaStore {
         return { removedManifest: false, deletedBlobs: [] };
       }
 
-      try {
-        await unlink(manifestPath);
-      } catch (err) {
-        if (!isEnoent(err)) throw err;
-        return { removedManifest: false, deletedBlobs: [] };
-      }
+      const others = await this.readManifests();
+      others.delete(manifestPath);
+      const stillReferenced = referencedIds(others.values());
 
-      const stillReferenced = await this.collectReferencedIds();
+      const removedManifest = await this.unlinkIfPresent(manifestPath);
       const deletedBlobs: string[] = [];
-
       for (const id of manifest.items) {
-        if (!isMediaId(id) || stillReferenced.has(id)) continue;
-        const target = this.blobPath(id);
-        try {
-          await unlink(target);
+        if (stillReferenced.has(id)) continue;
+        if (await this.unlinkIfPresent(this.blobPath(id))) {
           deletedBlobs.push(id);
-        } catch (err) {
-          if (!isEnoent(err)) throw err;
         }
       }
 
-      return { removedManifest: true, deletedBlobs };
+      return { removedManifest, deletedBlobs };
     });
   }
 
   /**
-   * Remove PR manifests older than ttlMs and unlink any unreferenced blobs.
+   * Remove PR manifests older than ttlMs and unlink the blobs only they
+   * referenced, plus blobs older than ttlMs that no manifest references (left
+   * by an upload or cleanup that was interrupted). Deletes nothing, and
+   * throws, when the surviving references can't be established.
    */
   async sweepExpired(
     nowMs?: number
@@ -550,59 +562,34 @@ export class MediaStore {
   private async sweepExpiredUnlocked(
     nowMs: number
   ): Promise<{ deletedManifests: number; deletedBlobs: string[] }> {
-    let manifestFiles: string[];
-    try {
-      manifestFiles = await readdir(this.prsDir);
-    } catch (err) {
-      if (isEnoent(err)) return { deletedManifests: 0, deletedBlobs: [] };
-      throw err;
-    }
-
     const cutoff = nowMs - this.config.ttlMs;
-    const expiredCandidateIds = new Set<string>();
-    const survivingReferenced = new Set<string>();
+    const surviving = await this.readManifests();
+    const expired = new Map<string, PrMediaManifest>();
+    for (const [path, manifest] of surviving) {
+      if (manifest.updatedAt >= cutoff) continue;
+      expired.set(path, manifest);
+      surviving.delete(path);
+    }
+
+    const stillReferenced = referencedIds(surviving.values());
+    const unreferenced = referencedIds(expired.values());
+    for (const id of await readdir(this.blobsDir)) {
+      if (!isMediaId(id) || stillReferenced.has(id)) continue;
+      const info = await lstat(this.blobPath(id)).catch((err) => {
+        if (isEnoent(err)) return null;
+        throw err;
+      });
+      if (info?.isFile() && info.mtimeMs < cutoff) unreferenced.add(id);
+    }
+
     let deletedManifests = 0;
-
-    for (const name of manifestFiles) {
-      if (!name.endsWith(".json") || name.startsWith(".")) continue;
-      const manifestPath = assertPathWithin(
-        this.prsDir,
-        join(this.prsDir, name)
-      );
-      const manifest = await this.readManifestFile(manifestPath);
-      if (!manifest) continue;
-
-      if (manifest.updatedAt < cutoff) {
-        try {
-          await unlink(manifestPath);
-          deletedManifests++;
-          for (const id of manifest.items) {
-            expiredCandidateIds.add(id);
-          }
-        } catch (err) {
-          if (!isEnoent(err)) throw err;
-        }
-      } else {
-        for (const id of manifest.items) {
-          survivingReferenced.add(id);
-        }
-      }
+    for (const path of expired.keys()) {
+      if (await this.unlinkIfPresent(path)) deletedManifests++;
     }
-
-    if (expiredCandidateIds.size === 0) {
-      return { deletedManifests, deletedBlobs: [] };
-    }
-
     const deletedBlobs: string[] = [];
-    for (const id of expiredCandidateIds) {
-      if (!isMediaId(id) || survivingReferenced.has(id)) continue;
-      const target = this.blobPath(id);
-      try {
-        await unlink(target);
-        deletedBlobs.push(id);
-      } catch (err) {
-        if (!isEnoent(err)) throw err;
-      }
+    for (const id of unreferenced) {
+      if (stillReferenced.has(id)) continue;
+      if (await this.unlinkIfPresent(this.blobPath(id))) deletedBlobs.push(id);
     }
 
     return { deletedManifests, deletedBlobs };

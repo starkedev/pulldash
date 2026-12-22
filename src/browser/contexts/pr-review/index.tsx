@@ -27,12 +27,6 @@ import {
   type TimelineEvent,
   type ReviewThread,
 } from "@/browser/contexts/github";
-import { useMediaEnabled } from "@/browser/contexts/server-scope";
-import {
-  mergedPrCleanupTracker,
-  requestPrMediaCleanup,
-  shouldTriggerMergedCleanup,
-} from "@/browser/lib/media-cleanup";
 
 // ============================================================================
 // File Sorting (match file tree order)
@@ -280,7 +274,6 @@ export class PRReviewStore {
   private github: GitHubStore;
   // Track recently approved workflow IDs to filter out stale API responses
   private recentlyApprovedWorkflowIds = new Set<number>();
-  private mediaEnabled = false;
 
   constructor(
     github: GitHubStore,
@@ -405,10 +398,6 @@ export class PRReviewStore {
 
   setViewerPermission = (permission: string | null) => {
     this.set({ viewerPermission: permission });
-  };
-
-  setMediaEnabled = (enabled: boolean) => {
-    this.mediaEnabled = enabled;
   };
 
   // ---------------------------------------------------------------------------
@@ -2255,11 +2244,6 @@ export class PRReviewStore {
         merge_method: mergeMethod,
       });
 
-      // Clean up any self-hosted PR media in the background once merged
-      if (this.mediaEnabled) {
-        void requestPrMediaCleanup(owner, repo, pr.number);
-      }
-
       // Invalidate timeline cache and refetch
       this.github.invalidateCache(`pr:${owner}/${repo}/${pr.number}:timeline`);
 
@@ -2640,23 +2624,10 @@ export function PRReviewProvider({
     storeRef.current?.setComments(comments);
   }, [comments]);
 
-  const mediaEnabled = useMediaEnabled();
-
   // Sync viewerPermission from props
   useEffect(() => {
     storeRef.current?.setViewerPermission(viewerPermission);
   }, [viewerPermission]);
-
-  // Sync server media capability and clean up media for PRs merged outside Pulldash
-  useEffect(() => {
-    storeRef.current?.setMediaEnabled(mediaEnabled);
-    if (
-      shouldTriggerMergedCleanup(pr, mediaEnabled) &&
-      mergedPrCleanupTracker.claim(owner, repo, pr.number)
-    ) {
-      void requestPrMediaCleanup(owner, repo, pr.number);
-    }
-  }, [mediaEnabled, owner, repo, pr.number, pr.merged, pr.merged_at, pr.body]);
 
   // Extract relevant users for @mention suggestions
   // Priority: PR participants (author, reviewers, assignees, commenters)

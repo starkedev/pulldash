@@ -80,12 +80,11 @@ Theme CSS variables available inside preview blocks: `--pd-bg`, `--pd-surface`, 
 Instead of base64-inlining large screenshots or videos into GitHub PR bodies, self-hosted instances can enable Pulldash's local media store (`PULLDASH_MEDIA_DIR` + `PULLDASH_MEDIA_TOKEN` in `~/.config/pulldash/env`):
 
 - **Allowed formats (verified by magic bytes):** PNG, JPEG, WebP, GIF, MP4, WebM (default max 25 MiB per asset via `PULLDASH_MEDIA_MAX_BYTES`).
-- **Private by default:** The browser fetches `/api/media/<id>` from the parent Pulldash origin (carrying your Cloudflare Access or reverse-proxy session) and injects ephemeral `blob:` URLs into the strictly sandboxed preview iframe (`sandbox="allow-scripts"`, no `allow-same-origin`).
-- **Automatic cleanup on PR merge:**
-  - Merging a PR in Pulldash immediately triggers `DELETE /api/media/pr/<owner>/<repo>/<number>`.
-  - Opening an already-merged PR in Pulldash also cleans up any remaining media for that PR.
-  - Optionally configure `PULLDASH_WEBHOOK_SECRET` and point a GitHub `pull_request` webhook at `POST /api/media/webhook` to clean up immediately even for PRs merged on GitHub or via CLI.
-  - A lazy TTL fallback (`PULLDASH_MEDIA_TTL_DAYS`, default `30`) sweeps unmerged/abandoned PR media automatically.
+- **Private by default:** The browser fetches `/api/media/<id>` from the parent Pulldash origin (carrying your Cloudflare Access or reverse-proxy session) and hands the file to the strictly sandboxed preview iframe (`sandbox="allow-scripts"`, no `allow-same-origin`), which shows it through its own `blob:` URL.
+- **Readable by the preview:** Scripts in a preview can read the media that same preview references; IDs are SHA-256 hashes, so whoever wrote the reference already had the file.
+- **Cleanup on PR merge:** Set `PULLDASH_WEBHOOK_SECRET` and point a GitHub `pull_request` webhook (content type `application/json`, same secret) at `POST /api/media/webhook`. GitHub's signed merge notice then deletes the PR's media, wherever the PR was merged. If Pulldash sits behind an auth proxy, let that one path through: the signature authenticates it.
+- **Expiry:** Without a webhook, media stays until `PULLDASH_MEDIA_TTL_DAYS` (default `30`) after the PR's last upload. Expired media, and files of that age left by an interrupted upload, are swept on the next upload.
+- **Fail-safe:** Media still used by another PR is kept. If a PR's record under `prs/` can't be read, cleanup deletes nothing and logs the file to repair or remove.
 
 ### Uploading and embedding media
 
@@ -106,7 +105,7 @@ The response returns a content-addressed `ref` (`pulldash-media://<sha256>.<ext>
 ```
 ````
 
-To manually delete a PR's media from CI or scripts:
+To delete a PR's media from CI or scripts (requires the media token):
 
 ```sh
 curl -fsS -X DELETE http://127.0.0.1:3002/api/media/pr/your-org/your-repo/123 \

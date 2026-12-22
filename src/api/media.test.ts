@@ -1,16 +1,21 @@
-import { test, expect, afterEach } from "bun:test";
+import { test, expect, afterEach, spyOn } from "bun:test";
 import { createHmac } from "crypto";
-import { mkdtemp, rm, stat, writeFile } from "fs/promises";
+import {
+  lutimes,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  utimes,
+  writeFile,
+} from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { createApi } from "./api";
-import {
-  isMediaId,
-  parsePrNumber,
-  parseRepoSlug,
-  PULLDASH_CLEANUP_ACTION,
-  PULLDASH_CLEANUP_HEADER,
-} from "./media-id";
+import { isMediaId, parsePrNumber, parseRepoSlug } from "./media-id";
 import {
   MediaStore,
   parseMediaConfig,
@@ -193,12 +198,8 @@ test("sniffMediaBytes accepts only allowed image/video magic bytes and rejects S
 // HTTP Routes: Upload, Serving, Range, Auth, Org Scoping
 // ============================================================================
 
-test("unconfigured media store reports mediaEnabled: false and does not mount /api/media", async () => {
+test("unconfigured media store does not mount /api/media", async () => {
   const app = createApi({ allowedOrgs: [], mediaConfig: null });
-
-  const cfgRes = await app.request("/api/config");
-  expect(cfgRes.status).toBe(200);
-  expect(await cfgRes.json()).toEqual({ allowedOrgs: [], mediaEnabled: false });
 
   const uploadRes = await app.request("/api/media", { method: "POST" });
   expect(uploadRes.status).toBe(404);
@@ -209,12 +210,6 @@ test("POST /api/media enforces bearer auth, allowedOrgs, maxBytes, and magic byt
   const app = createApi({
     allowedOrgs: ["acme"],
     mediaConfig: makeConfig(dir, { maxBytes: 32 }),
-  });
-
-  const cfgRes = await app.request("/api/config");
-  expect(await cfgRes.json()).toEqual({
-    allowedOrgs: ["acme"],
-    mediaEnabled: true,
   });
 
   // Missing auth -> 401
@@ -306,6 +301,93 @@ test("POST /api/media enforces bearer auth, allowedOrgs, maxBytes, and magic byt
   expect(body.pr).toBe(7);
 });
 
+test("POST /api/media stops reading a multipart body without Content-Length once it passes the limit", async () => {
+  const dir = await makeTempDir();
+  const app = createApi({
+    allowedOrgs: [],
+    mediaConfig: makeConfig(dir, { maxBytes: 32 }),
+  });
+
+  // A small valid file behind a 4 MiB junk field, sent in 64 KiB chunks
+  const enc = new TextEncoder();
+  const field = (name: string) =>
+    `--b\r\nContent-Disposition: form-data; name="${name}"`;
+  const chunks: Uint8Array[] = [
+    enc.encode(
+      `${field("repo")}\r\n\r\nacme/app\r\n${field("pr")}\r\n\r\n1\r\n` +
+        `${field("file")}; filename="a.png"\r\n\r\n`
+    ),
+    SAMPLE_PNG,
+    enc.encode(`\r\n${field("junk")}\r\n\r\n`),
+    ...Array.from({ length: 64 }, () => new Uint8Array(64 * 1024).fill(97)),
+    enc.encode("\r\n--b--\r\n"),
+  ];
+  let sent = 0;
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (sent < chunks.length) controller.enqueue(chunks[sent++]);
+        else controller.close();
+      },
+    },
+    { highWaterMark: 0 }
+  );
+
+  const res = await app.request("/api/media", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer test-upload-token",
+      "Content-Type": "multipart/form-data; boundary=b",
+    },
+    body,
+  });
+  expect(res.status).toBe(413);
+  expect(sent).toBeLessThan(10);
+});
+
+test("GET /api/media/:id must be revalidated, so deleted media stops being served", async () => {
+  const dir = await makeTempDir();
+  const app = createApi({ allowedOrgs: [], mediaConfig: makeConfig(dir) });
+  const auth = { Authorization: "Bearer test-upload-token" };
+
+  const up = await app.request("/api/media?repo=acme/app&pr=1", {
+    method: "POST",
+    headers: auth,
+    body: SAMPLE_PNG,
+  });
+  const { id } = (await up.json()) as { id: string };
+
+  const first = await app.request(`/api/media/${id}`);
+  expect(first.headers.get("cache-control")).toBe("private, no-cache");
+  const etag = first.headers.get("etag")!;
+  expect(etag).toBe(`"${id}"`);
+
+  // A proxy may weaken the ETag; a different one gets the full body
+  for (const [ifNoneMatch, status] of [
+    [etag, 304],
+    [`"other", W/${etag}`, 304],
+    ['"other"', 200],
+  ] as const) {
+    const res = await app.request(`/api/media/${id}`, {
+      headers: { "If-None-Match": ifNoneMatch },
+    });
+    expect(res.status).toBe(status);
+    expect(res.headers.get("etag")).toBe(etag);
+    expect((await res.arrayBuffer()).byteLength).toBe(
+      status === 304 ? 0 : SAMPLE_PNG.byteLength
+    );
+  }
+
+  await app.request("/api/media/pr/acme/app/1", {
+    method: "DELETE",
+    headers: auth,
+  });
+  const gone = await app.request(`/api/media/${id}`, {
+    headers: { "If-None-Match": etag },
+  });
+  expect(gone.status).toBe(404);
+});
+
 test("GET /api/media/:id serves with security headers, Range support, and rejects bad IDs", async () => {
   const dir = await makeTempDir();
   const app = createApi({ allowedOrgs: [], mediaConfig: makeConfig(dir) });
@@ -324,9 +406,6 @@ test("GET /api/media/:id serves with security headers, Range support, and reject
   expect(getRes.headers.get("content-type")).toBe("video/mp4");
   expect(getRes.headers.get("x-content-type-options")).toBe("nosniff");
   expect(getRes.headers.get("content-disposition")).toBe("inline");
-  expect(getRes.headers.get("cache-control")).toBe(
-    "private, max-age=31536000, immutable"
-  );
   expect(getRes.headers.get("accept-ranges")).toBe("bytes");
   expect(new Uint8Array(await getRes.arrayBuffer())).toEqual(SAMPLE_MP4);
 
@@ -396,49 +475,29 @@ test("DELETE /api/media/pr/:owner/:repo/:number removes exclusive blobs, keeps s
   await writeFile(rootCanary, "keep-me");
   await writeFile(blobCanary, "keep-me-too");
 
-  // Unauthenticated DELETE -> 401
-  expect(
-    (await app.request("/api/media/pr/acme/app/1", { method: "DELETE" })).status
-  ).toBe(401);
-
-  // Cross-site DELETE with spoofed header -> 401
-  expect(
-    (
-      await app.request("/api/media/pr/acme/app/1", {
-        method: "DELETE",
-        headers: {
-          [PULLDASH_CLEANUP_HEADER]: PULLDASH_CLEANUP_ACTION,
-          "Sec-Fetch-Site": "cross-site",
-        },
-      })
-    ).status
-  ).toBe(401);
-
-  // Mismatched Origin -> 401
-  expect(
-    (
-      await app.request("http://localhost:3002/api/media/pr/acme/app/1", {
-        method: "DELETE",
-        headers: {
-          [PULLDASH_CLEANUP_HEADER]: PULLDASH_CLEANUP_ACTION,
-          Origin: "https://evil.example",
-        },
-      })
-    ).status
-  ).toBe(401);
-
-  // Same-origin browser cleanup for PR #1 succeeds
-  const del1 = await app.request(
-    "http://localhost:3002/api/media/pr/acme/app/1",
+  // Without the media token, no header a client can send allows a delete
+  for (const headers of [
+    {},
+    { Authorization: "Bearer wrong-token" },
     {
-      method: "DELETE",
-      headers: {
-        [PULLDASH_CLEANUP_HEADER]: PULLDASH_CLEANUP_ACTION,
-        Origin: "http://localhost:3002",
-        "Sec-Fetch-Site": "same-origin",
-      },
-    }
-  );
+      "X-Pulldash-Action": "cleanup-pr-media",
+      Origin: "http://localhost:3002",
+      "Sec-Fetch-Site": "same-origin",
+    },
+  ] as Record<string, string>[]) {
+    const res = await app.request(
+      "http://localhost:3002/api/media/pr/acme/app/1",
+      { method: "DELETE", headers }
+    );
+    expect(res.status).toBe(401);
+  }
+  expect((await app.request(`/api/media/${exclusiveId}`)).status).toBe(200);
+  expect((await app.request(`/api/media/${sharedId}`)).status).toBe(200);
+
+  const del1 = await app.request("/api/media/pr/acme/app/1", {
+    method: "DELETE",
+    headers: { Authorization: "Bearer test-upload-token" },
+  });
   expect(del1.status).toBe(200);
   expect(await del1.json()).toEqual({
     ok: true,
@@ -450,7 +509,7 @@ test("DELETE /api/media/pr/:owner/:repo/:number removes exclusive blobs, keeps s
   expect((await app.request(`/api/media/${exclusiveId}`)).status).toBe(404);
   expect((await app.request(`/api/media/${sharedId}`)).status).toBe(200);
 
-  // Cleaning up PR #2 with bearer token now deletes the formerly shared blob
+  // Cleaning up PR #2 now deletes the formerly shared blob
   const del2 = await app.request("/api/media/pr/acme/app/2", {
     method: "DELETE",
     headers: { Authorization: "Bearer test-upload-token" },
@@ -625,4 +684,160 @@ test("MediaStore sweeps expired PR manifests and unreferenced blobs using inject
   expect(await store.readBlob(oldMedia.id)).toBeNull();
   expect(await store.readBlob(sharedMedia.id)).not.toBeNull();
   expect(await store.readBlob(freshMedia.id)).not.toBeNull();
+});
+
+test("cleanup deletes nothing while any PR manifest is unreadable or corrupt", async () => {
+  const dir = await makeTempDir();
+  const ttlMs = 7 * 24 * 60 * 60 * 1000;
+  const start = Date.now();
+  let currentTime = start;
+  const app = createApi({
+    allowedOrgs: [],
+    mediaConfig: makeConfig(dir, { ttlMs }),
+    now: () => currentTime,
+  });
+  const auth = { Authorization: "Bearer test-upload-token" };
+  const upload = async (pr: number, body: Uint8Array<ArrayBuffer>) => {
+    const res = await app.request(`/api/media?repo=acme/app&pr=${pr}`, {
+      method: "POST",
+      headers: auth,
+      body,
+    });
+    expect(res.status).toBe(201);
+    return ((await res.json()) as { id: string }).id;
+  };
+  const deletePr1 = () =>
+    app.request("/api/media/pr/acme/app/1", {
+      method: "DELETE",
+      headers: auth,
+    });
+
+  const shared = await upload(1, SAMPLE_PNG);
+  await upload(2, SAMPLE_PNG);
+  const manifest2 = join(dir, "prs", "acme_app_2.json");
+  const valid = await Bun.file(manifest2).text();
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+
+  const breakages: Array<() => Promise<unknown>> = [
+    // Not a readable file (stands in for any I/O or permission error)
+    () => mkdir(manifest2),
+    // Truncated JSON, wrong shape, and an item that isn't a media ID
+    () => writeFile(manifest2, valid.slice(0, 40)),
+    () => writeFile(manifest2, "null"),
+    () => writeFile(manifest2, valid.replace(shared, shared.slice(1))),
+  ];
+  for (const breakManifest of breakages) {
+    await rm(manifest2, { recursive: true });
+    await breakManifest();
+
+    currentTime = start;
+    const res = await deletePr1();
+    expect(res.status).toBe(500);
+    expect(((await res.json()) as { error: string }).error).toContain(
+      "acme_app_2.json"
+    );
+
+    // PR #1 is now expired: the upload succeeds, its TTL sweep deletes nothing
+    currentTime = start + 2 * ttlMs;
+    logged.mockClear();
+    await upload(3, SAMPLE_JPEG);
+    expect(logged).toHaveBeenCalledTimes(1);
+    expect((await readdir(join(dir, "prs"))).sort()).toEqual([
+      "acme_app_1.json",
+      "acme_app_2.json",
+      "acme_app_3.json",
+    ]);
+    expect((await app.request(`/api/media/${shared}`)).status).toBe(200);
+  }
+  logged.mockRestore();
+
+  // A manifest that is simply gone references nothing, so cleanup proceeds
+  await rm(manifest2, { recursive: true });
+  const res = await deletePr1();
+  expect(await res.json()).toEqual({
+    ok: true,
+    removedManifest: true,
+    deletedBlobs: [shared],
+  });
+});
+
+test("the TTL sweep removes old unreferenced blobs and nothing else", async () => {
+  const dir = await makeTempDir();
+  const ttlMs = 7 * 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  const old = new Date(now - 2 * ttlMs);
+  const store = new MediaStore(makeConfig(dir, { ttlMs }), { now: () => now });
+  const upload = (pr: number, bytes: Uint8Array) =>
+    store.store({ owner: "acme", repo: "app", pr, bytes });
+
+  const referenced = await upload(1, SAMPLE_PNG);
+  const blobs = join(dir, "blobs");
+  await utimes(join(blobs, referenced.id), old, old);
+
+  // What an upload interrupted between its blob and its manifest leaves behind
+  const orphan = await upload(2, SAMPLE_JPEG);
+  const reused = await upload(2, SAMPLE_WEBP);
+  await unlink(join(dir, "prs", "acme_app_2.json"));
+
+  const hex = (c: string) => c.repeat(64);
+  const outside = join(dir, "outside.png");
+  const oldCanaries = [
+    outside,
+    join(dir, `${hex("a")}.png`),
+    join(dir, "prs", `${hex("a")}.png`),
+    join(blobs, "canary.txt"),
+    join(blobs, `${hex("a")}.svg`),
+    join(blobs, `${hex("a")}.png.bak`),
+    join(blobs, `${hex("A")}.png`),
+  ];
+  for (const path of oldCanaries) await writeFile(path, "keep");
+  const youngOrphan = join(blobs, `${hex("b")}.png`);
+  await writeFile(youngOrphan, "keep");
+  await mkdir(join(blobs, `${hex("c")}.png`));
+  await symlink(outside, join(blobs, `${hex("d")}.png`));
+  await lutimes(join(blobs, `${hex("d")}.png`), old, old);
+  for (const path of [
+    ...oldCanaries,
+    join(blobs, `${hex("c")}.png`),
+    join(blobs, orphan.id),
+    join(blobs, reused.id),
+  ]) {
+    await utimes(path, old, old);
+  }
+
+  // Uploading the same bytes again claims the old blob and renews its age, so
+  // it stays safe even before its manifest is written.
+  await store.store({
+    owner: "acme",
+    repo: "app",
+    pr: 3,
+    bytes: SAMPLE_WEBP,
+  });
+  expect((await stat(join(blobs, reused.id))).mtimeMs).toBeGreaterThan(
+    now - ttlMs
+  );
+
+  // That upload's sweep removed only the orphan
+  expect((await readdir(blobs)).sort()).toEqual(
+    [
+      referenced.id,
+      reused.id,
+      "canary.txt",
+      `${hex("a")}.svg`,
+      `${hex("a")}.png.bak`,
+      `${hex("A")}.png`,
+      `${hex("b")}.png`,
+      `${hex("c")}.png`,
+      `${hex("d")}.png`,
+    ].sort()
+  );
+  for (const path of oldCanaries) {
+    expect(await Bun.file(path).text()).toBe("keep");
+  }
+
+  // Without the manifest directory nothing is known to be unreferenced
+  await utimes(join(blobs, referenced.id), old, old);
+  await rm(join(dir, "prs"), { recursive: true });
+  await expect(store.sweepExpired()).rejects.toThrow();
+  expect(await store.readBlob(referenced.id)).not.toBeNull();
 });

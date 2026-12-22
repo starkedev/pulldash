@@ -10,6 +10,7 @@ import {
   isVideoMediaId,
   PULLDASH_MEDIA_SCHEME,
 } from "../../api/media-id";
+import type { PreviewMediaItem, PreviewMediaState } from "./preview-media";
 
 export type HtmlPreviewLang = "html-preview" | "pr-html";
 export type PreviewTheme = "dark" | "light";
@@ -46,6 +47,8 @@ export const HTML_PREVIEW_MAX_HEIGHT = 4000;
 export const HTML_PREVIEW_RESIZE_EVENT =
   "pulldash:html-preview:resize" as const;
 export const HTML_PREVIEW_THEME_EVENT = "pulldash:html-preview:theme" as const;
+/** Sent by a new preview document, with the MessagePort it takes media on. */
+export const HTML_PREVIEW_READY_EVENT = "pulldash:html-preview:ready" as const;
 
 const PREVIEW_LANGS = new Set<string>(["html-preview", "pr-html"]);
 
@@ -417,8 +420,8 @@ export function clampPreviewHeight(height: number): number {
 /**
  * Defensive CSP for sandboxed PR HTML previews.
  * Allows self-contained inline styles, inline scripts, inline SVG, canvas,
- * and data:/https:/blob: images/media (with parent-injected blob: URLs for
- * Pulldash-hosted PR media) while blocking network exfiltration (fetch, XHR,
+ * and data:/https:/blob: images/media (blob: URLs are made inside the
+ * frame, for Pulldash-hosted PR media) while blocking network exfiltration (fetch, XHR,
  * WebSockets, form submission, external scripts).
  */
 export const HTML_PREVIEW_CSP = [
@@ -477,46 +480,50 @@ export function extractMediaRefs(html: string): string[] {
   return ids;
 }
 
+const PENDING_MEDIA_MARK = "#pulldash-media-";
+
 /**
- * Rewrite validated `pulldash-media://<id>` references inside raw preview HTML:
- * - resolved IDs become their parent-fetched `blob:` URLs
- * - failed/cleaned-up image IDs become a clean inline SVG placeholder
- * - pending image IDs become a transparent 1x1 pixel to avoid unknown-scheme errors
- * - failed/pending video IDs become empty strings (header badge conveys status)
+ * Stand-in for media that is still loading: a transparent pixel (or an empty
+ * video), tagged with the ID so the bridge script can find and replace it.
  */
-export function rewriteMediaRefs(
-  html: string,
-  resolved: ReadonlyMap<string, string>,
-  options?: {
-    failed?: ReadonlySet<string>;
-    loading?: boolean;
-    unavailableLabel?: string;
-  }
-): string {
+function pendingMediaSrc(id: string): string {
+  const src = isVideoMediaId(id) ? "data:," : TRANSPARENT_PIXEL_DATA_URI;
+  return `${src}${PENDING_MEDIA_MARK}${id}`;
+}
+
+/**
+ * Replace validated `pulldash-media://<id>` references inside raw preview HTML
+ * with placeholders. The bridge script fills them in as media arrives, so a
+ * late item never reloads the iframe (which would restart media already
+ * showing).
+ */
+export function rewriteMediaRefs(html: string): string {
   if (!html || !html.includes(PULLDASH_MEDIA_SCHEME)) return html;
+  return html.replace(MEDIA_REF_PATTERN, (_match, id: string) =>
+    pendingMediaSrc(id)
+  );
+}
 
-  let unavailableUri: string | null = null;
-  const getUnavailableUri = () => {
-    if (!unavailableUri) {
-      unavailableUri = buildUnavailableMediaDataUri(options?.unavailableLabel);
-    }
-    return unavailableUri;
-  };
-
-  return html.replace(MEDIA_REF_PATTERN, (fullMatch, id: string) => {
-    if (!isMediaId(id)) return fullMatch;
-    const blobUrl = resolved.get(id);
-    if (blobUrl) return blobUrl;
-
-    if (options?.failed?.has(id)) {
-      return isVideoMediaId(id) ? "" : getUnavailableUri();
-    }
-
-    if (options?.loading) {
-      return isVideoMediaId(id) ? "" : TRANSPARENT_PIXEL_DATA_URI;
-    }
-
-    return fullMatch;
+/**
+ * What to put in place of each placeholder, for the referenced `ids` that have
+ * settled. Failed images get a label; for video, the header badge says why.
+ */
+export function previewMediaItems(
+  ids: string[],
+  media: PreviewMediaState,
+  unavailableLabel?: string
+): PreviewMediaItem[] {
+  return ids.flatMap((id) => {
+    const placeholder = pendingMediaSrc(id);
+    const blob = media.resolved.get(id);
+    if (blob) return { placeholder, media: blob };
+    if (!media.failed.has(id)) return [];
+    return {
+      placeholder,
+      media: isVideoMediaId(id)
+        ? ""
+        : buildUnavailableMediaDataUri(unavailableLabel),
+    };
   });
 }
 
@@ -592,6 +599,7 @@ function buildBridgeScript(frameId: string): string {
   const safeFrameId = JSON.stringify(frameId);
   const resizeEvent = JSON.stringify(HTML_PREVIEW_RESIZE_EVENT);
   const themeEvent = JSON.stringify(HTML_PREVIEW_THEME_EVENT);
+  const readyEvent = JSON.stringify(HTML_PREVIEW_READY_EVENT);
 
   return `<script data-pulldash-bridge>
 (function () {
@@ -632,6 +640,69 @@ function buildBridgeScript(frameId: string): string {
     }
   }
 
+  var mediaMark = ${JSON.stringify(PENDING_MEDIA_MARK)};
+  // Placeholder -> src, for the media received so far
+  var sources = Object.create(null);
+
+  function fillText(text, swaps) {
+    if (text.indexOf(mediaMark) === -1 && text.indexOf("blob:") === -1) return text;
+    for (var from in swaps) text = text.split(from).join(swaps[from]);
+    return text;
+  }
+
+  // Swap settled media into an element still holding a placeholder. Elements
+  // without one are left alone, so media that is already showing keeps going.
+  function fillElement(el, swaps) {
+    var changed = false;
+    Array.prototype.forEach.call(el.attributes, function (attr) {
+      var next = fillText(attr.value, swaps);
+      if (next === attr.value) return;
+      attr.value = next;
+      changed = true;
+    });
+    if (el.tagName === "STYLE") {
+      var css = fillText(el.textContent, swaps);
+      if (css !== el.textContent) el.textContent = css;
+    }
+    // A <video> doesn't retry on its own when one of its <source>s changes
+    var player = el.parentNode;
+    if (changed && el.tagName === "SOURCE" && player && player.load && !player.readyState) {
+      player.load();
+    }
+  }
+
+  function fillTree(root, swaps) {
+    if (!root.querySelectorAll) return;
+    if (root.attributes) fillElement(root, swaps);
+    Array.prototype.forEach.call(root.querySelectorAll("*"), function (el) {
+      fillElement(el, swaps);
+    });
+  }
+
+  function receiveMedia(items) {
+    if (!Array.isArray(items)) return;
+    var swaps = Object.create(null);
+    var replaced = [];
+    items.forEach(function (item) {
+      if (!item || typeof item.placeholder !== "string") return;
+      if (item.placeholder.indexOf(mediaMark) === -1) return;
+      var isBlob = item.media instanceof Blob;
+      if (!isBlob && typeof item.media !== "string") return;
+      var src = isBlob ? URL.createObjectURL(item.media) : item.media;
+      var previous = sources[item.placeholder];
+      if (previous && previous.indexOf("blob:") === 0) {
+        swaps[previous] = src;
+        replaced.push(previous);
+      }
+      swaps[item.placeholder] = sources[item.placeholder] = src;
+    });
+    fillTree(document, swaps);
+    // The rest are freed with this document
+    replaced.forEach(function (url) {
+      URL.revokeObjectURL(url);
+    });
+  }
+
   window.addEventListener("message", function (event) {
     // Only Pulldash (the parent) sets the theme, not other frames or the page.
     if (!event || event.source !== window.parent) return;
@@ -655,7 +726,14 @@ function buildBridgeScript(frameId: string): string {
   }
 
   if (typeof MutationObserver !== "undefined" && document.body) {
-    var mo = new MutationObserver(function () {
+    var mo = new MutationObserver(function (records) {
+      // A script may insert a placeholder later, e.g. an image carousel
+      records.forEach(function (record) {
+        if (record.type === "attributes") fillElement(record.target, sources);
+        else Array.prototype.forEach.call(record.addedNodes, function (node) {
+          fillTree(node, sources);
+        });
+      });
       postHeight();
     });
     mo.observe(document.body, { childList: true, subtree: true, attributes: true });
@@ -668,6 +746,14 @@ function buildBridgeScript(frameId: string): string {
   }
   requestAnimationFrame(postHeight);
   postHeight();
+
+  // Last, so media is only sent once everything above is in place. Only the
+  // parent gets the other end of this channel, so only it can send media.
+  var channel = new MessageChannel();
+  channel.port1.onmessage = function (event) {
+    receiveMedia(event.data);
+  };
+  window.parent.postMessage({ type: ${readyEvent}, frameId: frameId }, "*", [channel.port2]);
 })();
 </script>`;
 }

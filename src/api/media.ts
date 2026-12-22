@@ -4,15 +4,13 @@
 
 import { createHash, createHmac, timingSafeEqual } from "crypto";
 import { open, readFile } from "fs/promises";
-import { Hono, type Context } from "hono";
+import { Hono } from "hono";
 import { isOrgSlug } from "./allowed-orgs";
 import {
   isMediaId,
   isRepoName,
   parsePrNumber,
   parseRepoSlug,
-  PULLDASH_CLEANUP_ACTION,
-  PULLDASH_CLEANUP_HEADER,
 } from "./media-id";
 import { MediaError, type MediaStore } from "./media-store";
 
@@ -53,54 +51,10 @@ function isOwnerAllowed(owner: string, allowedOrgs: string[]): boolean {
   return allowedOrgs.some((org) => org.toLowerCase() === lower);
 }
 
-function isSameOriginCleanupRequest(c: Context): boolean {
-  const action = c.req.header(PULLDASH_CLEANUP_HEADER);
-  if (action !== PULLDASH_CLEANUP_ACTION) return false;
-
-  const secFetchSite = c.req.header("sec-fetch-site")?.toLowerCase();
-  if (secFetchSite && secFetchSite !== "same-origin") {
-    return false;
-  }
-
-  const origin = c.req.header("origin");
-  if (origin) {
-    let originHost: string;
-    try {
-      originHost = new URL(origin).host.toLowerCase();
-    } catch {
-      return false;
-    }
-
-    const forwardedHost = c.req
-      .header("x-forwarded-host")
-      ?.split(",")[0]
-      ?.trim()
-      .toLowerCase();
-    const hostHeader = c.req.header("host")?.trim().toLowerCase();
-    let urlHost: string | undefined;
-    try {
-      urlHost = new URL(c.req.url).host.toLowerCase();
-    } catch {
-      urlHost = undefined;
-    }
-
-    const expectedHosts = new Set(
-      [forwardedHost, hostHeader, urlHost].filter((h): h is string =>
-        Boolean(h)
-      )
-    );
-    if (expectedHosts.size === 0 || !expectedHosts.has(originHost)) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
 async function readBodyCapped(
   request: Request,
   maxBytes: number
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   const contentLength = request.headers.get("content-length");
   if (contentLength && /^\d+$/.test(contentLength.trim())) {
     if (Number(contentLength.trim()) > maxBytes) {
@@ -176,6 +130,14 @@ function parseSingleByteRange(
   return { start, end };
 }
 
+/** `If-None-Match` comparison: a list, `*`, and proxy-weakened tags all match. */
+function matchesEtag(header: string | undefined, etag: string): boolean {
+  return (header ?? "")
+    .split(",")
+    .map((tag) => tag.trim().replace(/^W\//, ""))
+    .some((tag) => tag === etag || tag === "*");
+}
+
 async function readFileRange(
   filePath: string,
   start: number,
@@ -208,6 +170,15 @@ export function createMediaRoutes(
 ): Hono {
   const routes = new Hono();
 
+  // Cleanup that can't establish which blobs are still in use reports why
+  routes.onError((err, c) => {
+    console.error("Media request failed:", err);
+    if (err instanceof MediaError) {
+      return c.json({ error: err.message }, err.status);
+    }
+    return c.json({ error: "Media request failed" }, 500);
+  });
+
   // Upload media asset for a PR (bearer token required)
   routes.post("/", async (c) => {
     if (!verifyBearerToken(c.req.header("authorization"), store.config.token)) {
@@ -221,20 +192,15 @@ export function createMediaRoutes(
       let bytes: Uint8Array;
 
       if (contentType.includes("multipart/form-data")) {
-        const contentLength = c.req.header("content-length");
-        if (
-          contentLength &&
-          /^\d+$/.test(contentLength.trim()) &&
-          Number(contentLength.trim()) >
-            store.config.maxBytes + MULTIPART_OVERHEAD_BYTES
-        ) {
-          throw new MediaError(
-            413,
-            `Media payload exceeds limit of ${store.config.maxBytes} bytes`
-          );
-        }
-
-        const form = await c.req.formData();
+        // Cap the raw body before parsing: any field can be oversized, not
+        // only the file, and Content-Length may be absent.
+        const body = await readBodyCapped(
+          c.req.raw,
+          store.config.maxBytes + MULTIPART_OVERHEAD_BYTES
+        );
+        const form = await new Response(body, {
+          headers: { "Content-Type": c.req.header("content-type")! },
+        }).formData();
         rawRepo = form.get("repo");
         rawPr = form.get("pr");
         const file = form.get("file");
@@ -358,13 +324,9 @@ export function createMediaRoutes(
     return c.json({ ok: true, cleaned: true, ...result });
   });
 
-  // Delete all media referenced exclusively by a PR
+  // Delete all media referenced exclusively by a PR (bearer token required)
   routes.delete("/pr/:owner/:repo/:number", async (c) => {
-    const hasBearer = verifyBearerToken(
-      c.req.header("authorization"),
-      store.config.token
-    );
-    if (!hasBearer && !isSameOriginCleanupRequest(c)) {
+    if (!verifyBearerToken(c.req.header("authorization"), store.config.token)) {
       return c.json({ error: "Unauthorized" }, 401);
     }
 
@@ -399,11 +361,21 @@ export function createMediaRoutes(
       return c.json({ error: "Media not found" }, 404);
     }
 
+    // Media is deleted when its PR merges, so browsers must check back before
+    // reusing a cached copy. The ID is a content hash: a match costs no body.
+    const cacheHeaders = {
+      "Cache-Control": "private, no-cache",
+      ETag: `"${id}"`,
+    };
+    if (matchesEtag(c.req.header("if-none-match"), cacheHeaders.ETag)) {
+      return new Response(null, { status: 304, headers: cacheHeaders });
+    }
+
     const baseHeaders: Record<string, string> = {
+      ...cacheHeaders,
       "Content-Type": handle.contentType,
       "X-Content-Type-Options": "nosniff",
       "Content-Disposition": "inline",
-      "Cache-Control": "private, max-age=31536000, immutable",
       "Accept-Ranges": "bytes",
     };
 
