@@ -58,6 +58,7 @@ import {
   usePRReviewStore,
   getTimeAgo,
 } from "../contexts/pr-review";
+import { prMediaPath } from "@/api/media-id";
 import { parseDiffCached, type ParsedDiff } from "../lib/diff";
 import {
   useGitHub,
@@ -1065,6 +1066,8 @@ export const PROverview = memo(function PROverview() {
                   body={pr.body}
                   bodyHtml={pr.body_html}
                   allowHtmlPreview
+                  prMerged={Boolean(pr.merged || pr.merged_at)}
+                  mediaPath={prMediaPath(owner, repo, pr.number)}
                   isAuthor
                   reactions={reactions.issue}
                   onAddReaction={canWrite ? handleAddPRReaction : undefined}
@@ -2252,6 +2255,8 @@ function CommentBox({
   body,
   bodyHtml,
   allowHtmlPreview,
+  prMerged,
+  mediaPath,
   isAuthor,
   reactions,
   onAddReaction,
@@ -2269,6 +2274,10 @@ function CommentBox({
   bodyHtml?: string;
   /** Allow opt-in sandboxed ```html-preview / ```pr-html blocks */
   allowHtmlPreview?: boolean;
+  /** Whether the parent PR is already merged */
+  prMerged?: boolean;
+  /** Where the viewed PR's self-hosted preview media is served */
+  mediaPath?: string | null;
   isAuthor?: boolean;
   reactions?: Reaction[];
   onAddReaction?: (content: ReactionContent) => void;
@@ -2336,6 +2345,8 @@ function CommentBox({
           <Markdown
             html={bodyHtml}
             allowHtmlPreview={allowHtmlPreview}
+            prMerged={prMerged}
+            mediaPath={mediaPath}
             emptyState={
               <p className="text-sm text-muted-foreground italic">
                 No description provided.
