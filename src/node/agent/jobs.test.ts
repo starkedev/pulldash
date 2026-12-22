@@ -77,6 +77,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     reviews: [] as unknown[],
     replies: [2, 4, 6, 8],
     body: "please fix",
+    preparing: undefined as (() => void) | undefined,
   };
   const baselines: string[] = [];
   const delivered = new Set([initial]);
@@ -101,6 +102,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
       selected.push([_repo, profile]);
       prepared.push(context);
       baselines.push(baseline);
+      state.preparing?.();
       if (state.checksFail) throw new CheckFailed(_repo);
       if (state.preparationFails) throw Error("preparation failed");
       if (state.paused === "Codex") throw new ProviderPaused("Codex");
@@ -1291,6 +1293,15 @@ test("a CLI group that never pushed returns its replies to the queue", async () 
     expect(job()).toMatchObject({ status: "done", confirmedPush: fix });
     expect(queued()).toEqual([]);
   }
+});
+
+test("a job shows when it started while its fix is still being prepared", async () => {
+  const { state, submitGroup, job } = await cliGroup();
+  let during: string | undefined;
+  state.preparing = () => (during = job().startedAt);
+  await submitGroup();
+  expect(during).toBeString();
+  expect(job().startedAt).toBe(during);
 });
 
 test("the CLI retries a rejected push and resumes a pause without giving up its replies", async () => {

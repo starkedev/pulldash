@@ -627,6 +627,7 @@ export function createWorker(
       }
       if (fresh) {
         j.startedAt ??= new Date().toISOString();
+        store.save(record);
         await verify(j.head);
         const result = await runner.prepare(
           j.repo,
