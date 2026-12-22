@@ -9,6 +9,9 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage"/stayble/web "$stage"/stayble/api "$stage"/recorder "$stage"/browsers
 cp "$src/target/debug/stayble" "$stage/stayble/server"
+# The commands staging's morning reset replays, so recordings show the same demo businesses.
+(cd "$src" && bun -e 'const { seedCommands } = await import("./dev/seed.ts"); process.stdout.write(await seedCommands());') >"$stage/stayble/seed-commands.tsv"
+test -s "$stage/stayble/seed-commands.tsv"
 cp "$(node -p process.execPath)" "$stage/node"
 cp -a "$src/node_modules" "$src/bun.lock" "$stage/stayble/"
 cp -a "$src/web/node_modules" "$stage/stayble/web/"

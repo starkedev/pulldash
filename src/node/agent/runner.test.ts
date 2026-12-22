@@ -175,7 +175,7 @@ test("isolated git fixture proves incremental ranges, rejected stale pushes, no-
 }, 30000);
 
 test.if(!!process.env.PULLDASH_STAYBLE_IMAGE)(
-  "the offline Stayble image records sign-in validation from tracked source",
+  "the offline Stayble image records sign-in validation and the signed-in demo business",
   async () => {
     const checkout = process.env.PULLDASH_STAYBLE_CHECKOUT;
     if (!checkout)
@@ -187,23 +187,43 @@ test.if(!!process.env.PULLDASH_STAYBLE_IMAGE)(
         ["checkout-index", "--all", "--prefix=" + source + "/"],
         { cwd: checkout }
       );
-      const result = await recordApp(
-        source,
-        {
-          image: process.env.PULLDASH_STAYBLE_IMAGE!,
-          command: "true",
-          record: "sh /opt/recorder/stayble-record.sh",
-        },
-        JSON.stringify([
-          ["open", "/"],
+      const record = async (name: string, steps: string[][]) => {
+        const result = await recordApp(
+          source,
+          {
+            image: process.env.PULLDASH_STAYBLE_IMAGE!,
+            command: "true",
+            record: "sh /opt/recorder/stayble-record.sh",
+          },
+          JSON.stringify(steps)
+        );
+        if ("error" in result) throw Error(result.error);
+        expect(result.video.byteLength).toBeGreaterThan(1024);
+        // Keep the videos when asked, to look at what was recorded.
+        const out = process.env.PULLDASH_STAYBLE_VIDEOS;
+        if (out) await Bun.write(join(out, name + ".webm"), result.video);
+      };
+      await Promise.all([
+        record("sign-in", [
+          ["open", "http://login.localhost:4173/"],
           ["waitFor", "#email"],
           ["fill", "#email", "invalid"],
           ["click", "button[type=submit]"],
           ["waitFor", "#email-error"],
-        ])
-      );
-      if ("error" in result) throw Error(result.error);
-      expect(result.video.byteLength).toBeGreaterThan(1024);
+        ]),
+        // Only the seeded business has this sample customer.
+        record("signed-in", [
+          ["open", "/customers"],
+          ["waitFor", "text=Hemi Walker"],
+          ["click", "text=Hemi Walker"],
+          ["click", "text=Trial or meet-and-greet first"],
+          ["waitFor", "text=Needs a trial or meet-and-greet"],
+          // The change was saved, so it is still there on a fresh page.
+          ["open", "/customers"],
+          ["click", "text=Hemi Walker"],
+          ["waitFor", "text=Needs a trial or meet-and-greet"],
+        ]),
+      ]);
     } finally {
       await rm(source, { recursive: true, force: true });
     }

@@ -45,16 +45,20 @@ For example, with an image-provided launcher that starts the app and returns onc
 }
 ```
 
-The command receives up to 40 steps as JSON on stdin, starting with `["open","/path"]`. Subsequent steps may open another path, click a CSS selector, fill a selector with text, or wait for a selector to become visible. Keep logs on stderr. Only base64 WebM goes to stdout, limited to 8 MiB decoded. A custom recorder can implement the same contract. Never evaluate steps as shell commands.
+The command receives up to 40 steps as JSON on stdin, starting with `["open","/path"]`. `RECORD_ORIGIN` lists the local sites steps may open, separated by spaces, and paths open on the first. `RECORD_STORAGE_STATE` optionally holds Playwright storage state as JSON, such as a demo user's session. Subsequent steps may open another path, click a CSS selector, fill a selector with text, or wait for a selector to become visible. Keep logs on stderr. Only base64 WebM goes to stdout, limited to 8 MiB decoded. A custom recorder can implement the same contract. Never evaluate steps as shell commands.
 
 The footer loads the video on demand through the authenticated agent route. SQLite retains the latest successful recording per PR, outside polling responses and GitHub replies. A new successful recording replaces the previous one.
 
-### Stayble sign-in sample
+### Stayble sample
 
 Run `sh deploy/build-stayble-recorder.sh <checkout> <image-id>` on the worker host with a trusted, clean Stayble checkout prepared by its worktree setup and the ID of its existing Ubuntu test image. The build uses the local Node executable, Bun dependencies, generated API client and debug server. Install the matching Playwright Chromium headless shell and FFmpeg in the host Playwright cache first. The build downloads system libraries. Recording itself runs offline.
 
-Use the resulting full image ID for Stayble in the private repository map. Leave the check command unchanged and set `record` to `sh /opt/recorder/stayble-record.sh`. The launcher serves the proposed web source at the login origin with an empty temporary database. The server and generated client come from the image. Rebuild it for API, backend or dependency changes. This sample covers the public login site. It has no seeded business, user session or production data.
+Use the resulting full image ID for Stayble in the private repository map. Leave the check command unchanged and set `record` to `sh /opt/recorder/stayble-record.sh`. The launcher serves the proposed web source. The server, generated client and seed commands come from the image. Rebuild it for API, backend, seed or dependency changes.
 
-Ask Send to T3 to open `/`, wait for `#email`, fill it with `invalid`, click `button[type=submit]` and wait for `#email-error`. The initial wait keeps startup out of the clip. The checked-in recorder uses the Playwright screencast API tested with Stayble’s Playwright 1.64.1.
+Each recording starts from the demo businesses that Stayble's staging resets to each morning, seeded afresh so dates are current. The build takes the commands from the checkout's `dev/seed.ts`. A recording contains no production data and nothing people entered on staging, and its changes are discarded afterwards. The seed includes the names and email addresses of the team members listed in that file, so team pages show them.
 
-For a local check, set `PULLDASH_STAYBLE_CHECKOUT` to the prepared checkout and `PULLDASH_STAYBLE_IMAGE` to the resulting image ID. Run `bun test src/node/agent/runner.test.ts`. The test exports the Git index to a temporary directory, so local databases and credentials stay outside the container.
+Paths open Kōwhai Kennels & Cattery, signed in as its sample owner. The login site, `http://login.localhost:4173/`, opens signed out.
+
+For example, ask Send to T3 to record opening `/customers`, waiting for Hemi Walker and opening that customer. For the sign-in page, ask it to open `http://login.localhost:4173/`, wait for `#email`, fill it with `invalid`, click `button[type=submit]` and wait for `#email-error`. The initial wait keeps startup out of the clip. The checked-in recorder uses the Playwright screencast API tested with Stayble’s Playwright 1.64.1.
+
+For a local check, set `PULLDASH_STAYBLE_CHECKOUT` to the prepared checkout and `PULLDASH_STAYBLE_IMAGE` to the resulting image ID. Run `bun test src/node/agent/runner.test.ts`. Set `PULLDASH_STAYBLE_VIDEOS` to a directory to keep the videos. The test exports the Git index to a temporary directory, so local databases and credentials stay outside the container.

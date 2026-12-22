@@ -5,5 +5,5 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browsers
 COPY node /usr/local/bin/node
 COPY browsers /opt/browsers
 COPY stayble /opt/stayble
-RUN apt-get install -y --no-install-recommends ca-certificates libatomic1
+RUN apt-get install -y --no-install-recommends ca-certificates libatomic1 tzdata
 COPY recorder /opt/recorder

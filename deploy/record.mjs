@@ -2,7 +2,12 @@
 import { readFile, stat, mkdtemp } from "node:fs/promises";
 import { chromium } from "playwright";
 
-const origin = process.env.RECORD_ORIGIN ?? "http://127.0.0.1:4173";
+// Local sites the steps may open, separated by spaces. Paths open on the first.
+const origins = (process.env.RECORD_ORIGIN ?? "http://127.0.0.1:4173").split(
+  " "
+);
+// Optional Playwright storage state, such as a demo user's session cookie.
+const storageState = JSON.parse(process.env.RECORD_STORAGE_STATE ?? "null");
 let input = "";
 for await (const chunk of process.stdin.setEncoding("utf8")) input += chunk;
 const steps = JSON.parse(input);
@@ -11,8 +16,15 @@ if (steps[0]?.[0] !== "open") throw Error("Expected an initial app route");
 const browser = await chromium.launch({ slowMo: 300 });
 try {
   const viewport = { width: 1280, height: 720 };
-  const context = await browser.newContext({ viewport });
+  const context = await browser.newContext({
+    viewport,
+    ...(storageState && { storageState }),
+  });
   context.setDefaultTimeout(30000);
+  // The container has no network, but the app's own server is local.
+  await context.addInitScript(() =>
+    Object.defineProperty(Navigator.prototype, "onLine", { get: () => true })
+  );
   const page = await context.newPage();
   const path =
     (await mkdtemp((process.env.TMPDIR || "/tmp") + "/record-")) + "/app.webm";
@@ -22,8 +34,9 @@ try {
     if (typeof target !== "string") throw Error("Missing target");
     switch (action) {
       case "open": {
-        const url = new URL(target, origin);
-        if (url.origin !== origin) throw Error("Expected a local app path");
+        const url = new URL(target, origins[0]);
+        if (!origins.includes(url.origin))
+          throw Error("Expected a local app path");
         const response = await page.goto(url.href);
         if (!response?.ok()) throw Error("App route unavailable");
         break;
