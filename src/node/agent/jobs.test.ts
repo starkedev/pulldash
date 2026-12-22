@@ -56,6 +56,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     author: config.author,
     stale: false,
     preparationFails: false,
+    recording: undefined as import("./runner").Recording | undefined,
     paused: "",
     pushes: 0,
     oldHeadReads: 0,
@@ -106,6 +107,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
       return {
         run: state.fallback ? { ...fixRun, provider: "agy" as const } : fixRun,
         summary: "summary",
+        recording: state.recording,
         tip,
         patch: baseline === tip ? "" : baseline + ".." + tip,
         baseline: state.ignoreBaseline ? head : baseline,
@@ -594,6 +596,7 @@ test("the repo file accepts only the five approved remotes with pinned checks", 
     { "starkedev/board": profile },
     { "aidan-starke/relay": profile },
     { "starkedev/relay": { ...profile, command: " " } },
+    { "starkedev/relay": { ...profile, record: 1 } },
     { "starkedev/sharedle": { ...profile, image: "latest" } },
   ])
     expect(() => parseRepositories(bad)).toThrow();
@@ -761,6 +764,45 @@ test("preparation failure releases inputs but replay of the same receipt cannot 
   expect(
     await (await worker.app.request("/inbox" + query, { headers })).json()
   ).toMatchObject({ ids: data.ids });
+});
+
+test("recordings require Access and an exact PR and job, outside polling and public replies", async () => {
+  const { worker, state, posted } = fixture();
+  const video = new TextEncoder().encode("private video");
+  state.recording = { video };
+  const id = crypto.randomUUID();
+  const data = {
+    repo: config.repo,
+    pr: 1,
+    id,
+    head: initial,
+    ids: [-2, 2, 4, 6, 8],
+    message: "Record the app",
+  };
+  expect(
+    (
+      await worker.app.request("/send", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(data),
+      })
+    ).status
+  ).toBe(202);
+  await worker.settle();
+  const path = "/recording" + query + "&id=" + id;
+  expect((await worker.app.request(path)).status).toBe(403);
+  for (const wrong of [path + "a", path.replace("pr=1", "pr=2")])
+    expect((await worker.app.request(wrong, { headers })).status).toBe(404);
+  const response = await worker.app.request(path, { headers });
+  expect(response.headers.get("content-type")).toBe("video/webm");
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(await response.bytes()).toEqual(video);
+  const status = await (
+    await worker.app.request("/status" + query + "&summary=1", { headers })
+  ).json();
+  expect(status.jobs[0].recorded).toBe(true);
+  expect(status.jobs[0].recording).toBeUndefined();
+  expect(posted).toEqual([]);
 });
 
 test("a baseline lost to a rebase falls back to the current head", async () => {
@@ -1093,4 +1135,35 @@ test("submitted review summaries are sent once without colliding with other comm
   // Only inline threads can take a reply.
   expect([...new Set(posted.map((p) => p.in_reply_to_id))]).toEqual([1, 3]);
   expect((await inbox()).ids).toEqual([]);
+});
+
+test("a remade or released fix drops the recording of the earlier attempt", async () => {
+  const video = new TextEncoder().encode("video");
+  const played = { recording: { video }, shown: [true, undefined] };
+  const failed = {
+    recording: { error: "No app" },
+    shown: [undefined, "No app"],
+  };
+  for (const [first, second] of [
+    [played, failed],
+    [failed, played],
+  ]) {
+    const { state, sendAll, resume, worker } = fixture();
+    const shown = async (index = 0) => {
+      const response = await worker.app.request("/status" + query, { headers });
+      const { recorded, recordingError } = (await response.json()).jobs[index];
+      return [recorded, recordingError];
+    };
+    state.pushFails = "rejected";
+    state.recording = first.recording;
+    await sendAll();
+    expect(await shown()).toEqual(first.shown);
+    state.recording = second.recording;
+    await resume();
+    expect(await shown()).toEqual(second.shown);
+    // A newer group releases it, whichever way its recording went.
+    state.recording = undefined;
+    await sendAll("newer");
+    expect(await shown(1)).toEqual([undefined, undefined]);
+  }
 });

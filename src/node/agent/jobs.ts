@@ -1,7 +1,7 @@
 import { ProviderPaused, type Run } from "./t3";
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { type TestProfile, CheckFailed } from "./runner";
+import { type Recording, type TestProfile, CheckFailed } from "./runner";
 import { Database } from "bun:sqlite";
 import { accessVerifier } from "./access";
 import { Hono } from "hono";
@@ -26,6 +26,7 @@ type Runner = {
     run: Run<"Codex" | "agy">;
     tip: string;
     summary: string;
+    recording?: Recording;
     patch: string;
     baseline: string;
     push(): Promise<void>;
@@ -54,6 +55,8 @@ type Job = RequestData & {
   reviewRun?: Run<"Claude" | "agy">;
   stage: string;
   result?: string;
+  recordingError?: string;
+  recorded?: boolean;
   error?: string;
   retryable?: boolean;
   tip?: string;
@@ -104,6 +107,8 @@ function forget(record: RecordData) {
   delete record.job.tip;
   delete record.job.patch;
   delete record.job.fixRun;
+  delete record.job.recorded;
+  delete record.job.recordingError;
   delete record.summary;
 }
 // A group that needed no edits and has not posted its answer.
@@ -457,6 +462,9 @@ export function createWorker(
   wait: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms)
 ) {
   const targets = "targets" in config ? config.targets : [config];
+  db.run(
+    "CREATE TABLE IF NOT EXISTS recordings(repo TEXT, pr INTEGER, job TEXT, video BLOB, PRIMARY KEY(repo,pr))"
+  );
   const repositories = new Map(
     targets.map((target) => [
       target.repo,
@@ -616,6 +624,21 @@ export function createWorker(
           j.patch = result.patch;
           j.baseline = result.baseline;
           record.summary = result.summary;
+          delete j.recordingError;
+          delete j.recorded;
+          if (result.recording) {
+            if ("error" in result.recording)
+              j.recordingError = result.recording.error;
+            else {
+              db.run("INSERT OR REPLACE INTO recordings VALUES (?,?,?,?)", [
+                j.repo,
+                j.pr,
+                j.id,
+                result.recording.video,
+              ]);
+              j.recorded = true;
+            }
+          }
           checkpoint(pushing);
           if (j.tip !== j.head) {
             await result.push();
@@ -729,6 +752,26 @@ export function createWorker(
         403
       );
     return next();
+  });
+  app.get("/recording", (c) => {
+    const { repo, pr, id } = c.req.query();
+    repository(repo);
+    check(positive(Number(pr)) && id, "Invalid recording request.");
+    const row = db
+      .query<
+        { video: Uint8Array },
+        [string, number, string]
+      >("SELECT video FROM recordings WHERE repo=? AND pr=? AND job=?")
+      .get(repo, Number(pr), id);
+    if (!row) return c.notFound();
+    return new Response(row.video as BodyInit, {
+      headers: {
+        "Content-Type": "video/webm",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cache-Control": "no-store",
+      },
+    });
   });
   app.get("/status", (c) => {
     const pr = Number(c.req.query("pr"));
@@ -1042,13 +1085,21 @@ export function parseRepositories(value: unknown): Target[] {
         /^[0-9a-f]{64}$/.test(profile.image) &&
         typeof profile.command === "string" &&
         profile.command.trim() &&
-        !profile.command.includes("\0"),
+        !profile.command.includes("\0") &&
+        (profile.record === undefined ||
+          (typeof profile.record === "string" &&
+            profile.record.trim() &&
+            !profile.record.includes("\0"))),
       "Missing or invalid pinned test image or command for " + repo
     );
     return {
       repo,
       prefix: "",
-      profile: { image: profile.image, command: profile.command },
+      profile: {
+        image: profile.image,
+        command: profile.command,
+        ...(profile.record && { record: profile.record }),
+      },
     };
   });
 }

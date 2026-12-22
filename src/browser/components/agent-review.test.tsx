@@ -11,6 +11,7 @@ import {
   SendForm,
   settleDraft,
   AgentPatch,
+  AgentRecording,
   ResumeGroup,
   withCachedPatches,
 } from "./agent-review";
@@ -529,5 +530,21 @@ test("an unanswered submission keeps its ID and payload until the worker account
       await page.settle(() => page.send().click());
       expect(calls[3].id).not.toBe(calls[0].id);
     }
+  );
+});
+
+test("recordings stay unloaded until playback and explain unavailable apps", () => {
+  const render = (job: Parameters<typeof AgentRecording>[0]["job"]) =>
+    renderToStaticMarkup(
+      <AgentRecording job={job} query="repo=owner%2Fproject&pr=1" />
+    );
+  const output = render({ id: "job", recorded: true, tip: "aabbccdd123" });
+  expect(output).toContain("App recording · aabbccdd");
+  expect(output).toContain('preload="none"');
+  expect(output).toContain(
+    "/api/agent/recording?repo=owner%2Fproject&amp;pr=1&amp;id=job"
+  );
+  expect(render({ id: "job", recordingError: "No app" })).toBe(
+    "<span>No app</span>"
   );
 });

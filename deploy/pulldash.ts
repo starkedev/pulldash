@@ -23,6 +23,7 @@ const fix = Schema.Struct({
   read: Schema.Array(Schema.String),
   edits: Schema.Array(edit),
   summary: Schema.String,
+  recording: Schema.String,
 });
 const review = Schema.Struct({ text: Schema.String });
 
