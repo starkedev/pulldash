@@ -15,7 +15,7 @@ test("CLI and browser share submitted replies through one authenticated worker",
     author: "owner",
     prefix: "feature/",
     origin: "https://pull.example.org",
-    key: "browser",
+    verify: async (jwt: string) => jwt === "browser",
     token: "worker",
   };
   const initial = "a".repeat(40),
@@ -23,6 +23,7 @@ test("CLI and browser share submitted replies through one authenticated worker",
   const user = { login: config.author };
   let head = initial;
   const posted: string[] = [];
+  const general: unknown[] = [];
   async function upstream(url: string, init: RequestInit) {
     const path = new URL(url).pathname;
     if (path === "/user") return Response.json(user);
@@ -44,6 +45,9 @@ test("CLI and browser share submitted replies through one authenticated worker",
         base: { ref: "main", sha: initial },
       });
     if (path.endsWith("/commits")) return Response.json([{ sha: initial }]);
+    if (path.endsWith("/reviews")) return Response.json([]);
+    if (path.endsWith("/issues/1/comments") && init.method !== "POST")
+      return Response.json(general);
     if (path.endsWith("/comments") && init.method !== "POST")
       return Response.json([
         {
@@ -62,12 +66,11 @@ test("CLI and browser share submitted replies through one authenticated worker",
     ) {
       const body = JSON.parse(String(init.body)).body;
       posted.push(body);
-      return Response.json({
-        id: 100 + posted.length,
-        in_reply_to_id: 1,
-        user,
-        body,
-      });
+      const comment = { id: 100 + posted.length, user, body };
+      if (path.endsWith("/replies"))
+        return Response.json({ ...comment, in_reply_to_id: 1 });
+      general.push(comment);
+      return Response.json(comment);
     }
     throw Error("Unexpected upstream request");
   }
@@ -79,6 +82,7 @@ test("CLI and browser share submitted replies through one authenticated worker",
         return {
           run: { provider: "Codex", threadId: "b", runId: "fix" },
           tip,
+          baseline: initial,
           patch: "+fixed",
           summary: "Fixed",
           async push() {
@@ -132,12 +136,20 @@ test("CLI and browser share submitted replies through one authenticated worker",
   await cli(write);
   expect(posted).toEqual(["**Pull agent**\n\nThanks"]);
   await cli("queue add app 1 --reply 2");
-  const browser = await app.request("/api/agent/status?repo=owner/app&pr=1", {
-    headers: { Origin: config.origin, "X-Pulldash-Key": config.key },
-  });
-  expect(await browser.json()).toMatchObject({
-    queue: { replies: [{ root: 1, reply: 2 }] },
-  });
+  const browser = async (path: string) => {
+    const response = await app.request(
+      "/api/agent/" + path + "?repo=owner/app&pr=1",
+      {
+        headers: {
+          Origin: config.origin,
+          "Cf-Access-Jwt-Assertion": "browser",
+        },
+      }
+    );
+    return response.json();
+  };
+  // The browser can still send the queued reply, but not the agent's comment.
+  expect((await browser("inbox")).ids).toEqual([1, 2]);
   const preview = await cli("fix app 1 --dry-run");
   expect(preview.head).toBe(initial);
   expect(head).toBe(initial);
@@ -150,6 +162,8 @@ test("CLI and browser share submitted replies through one authenticated worker",
     confirmedPush: tip,
   });
   expect((await cli("queue list app 1")).replies).toEqual([]);
+  expect((await browser("inbox")).ids).toEqual([1]);
+  expect((await browser("status")).jobs[0].id).toBe(result.id);
   expect(posted.length).toBe(3);
   db.close();
 });

@@ -1,4 +1,4 @@
-import { AgentBadge, QueueButton, useAgentQueue } from "./agent-review";
+import { AgentBadge } from "./agent-review";
 import React, {
   useState,
   useEffect,
@@ -74,7 +74,6 @@ import {
   type PullRequest,
 } from "../contexts/github";
 import { useCanWrite } from "../contexts/auth";
-import { useTelemetry } from "../contexts/telemetry";
 
 // ============================================================================
 // Types
@@ -95,7 +94,6 @@ export const PROverview = memo(function PROverview() {
   const github = useGitHub();
   const store = usePRReviewStore();
   const canWrite = useCanWrite();
-  const { track } = useTelemetry();
   const pr = usePRReviewSelector((s) => s.pr);
   const owner = usePRReviewSelector((s) => s.owner);
   const repo = usePRReviewSelector((s) => s.repo);
@@ -236,17 +234,8 @@ export const PROverview = memo(function PROverview() {
   }, [store, pr.state, pr.merged]);
 
   const handleMerge = useCallback(async () => {
-    const success = await store.mergePR();
-    if (success) {
-      // Track PR merged
-      track("pr_merged", {
-        pr_number: pr.number,
-        owner,
-        repo,
-        merge_method: store.getSnapshot().mergeMethod,
-      });
-    }
-  }, [store, track, pr.number, owner, repo]);
+    await store.mergePR();
+  }, [store]);
 
   const handleApproveWorkflows = useCallback(async () => {
     await store.approveWorkflows();
@@ -2669,7 +2658,6 @@ function ReviewThreadBox({
     };
   }, [parsedDiff, firstComment]);
 
-  const queue = useAgentQueue(firstComment?.databaseId);
   const [replyError, setReplyError] = useState(false);
   // Early return after all hooks
   if (comments.length === 0 || !firstComment) return null;
@@ -2698,17 +2686,13 @@ function ReviewThreadBox({
     );
   }
 
-  const handleSubmitReply = async (enqueue = false) => {
+  const handleSubmitReply = async () => {
     if (!onReply || submitting || !replyText.trim()) return;
     setSubmitting(true);
     try {
       setReplyError(false);
-      const id = await onReply(
-        thread.id,
-        firstComment.databaseId,
-        replyText.trim()
-      );
-      if (enqueue) queue?.(id);
+      await onReply(thread.id, firstComment.databaseId, replyText.trim());
+
       setReplyText("");
       setShowReplyBox(false);
     } catch {
@@ -2941,12 +2925,6 @@ function ReviewThreadBox({
                     <span role="alert">
                       Could not confirm reply. Check GitHub before retrying.
                     </span>
-                  )}
-                  {queue && (
-                    <QueueButton
-                      onClick={() => handleSubmitReply(true)}
-                      disabled={!replyText.trim() || submitting}
-                    />
                   )}
                   <button
                     onClick={() => handleSubmitReply()}

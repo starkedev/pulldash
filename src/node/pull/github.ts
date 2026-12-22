@@ -2,6 +2,8 @@ import { published } from "./published";
 type Send = (url: string, init: RequestInit) => Promise<Response>;
 type Args = Record<string, unknown>;
 
+export const agentHeading = "**Pull agent**";
+
 function check(
   condition: unknown,
   message = "Incomplete GitHub response"
@@ -18,7 +20,7 @@ function label(body: unknown) {
     typeof body === "string" && body.trim() && body.length <= 65000,
     "Invalid comment body"
   );
-  return "**Pull agent**\n\n" + body;
+  return agentHeading + "\n\n" + body;
 }
 
 function summary(item: any) {

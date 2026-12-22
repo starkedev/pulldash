@@ -24,7 +24,7 @@ export function sharedQueue(db: Database, author: string) {
     repo: string,
     pr: number,
     r: Selection,
-    state: "queued" | "removed" | "submitted"
+    state: "queued" | "removed"
   ) {
     db.run(
       "INSERT OR REPLACE INTO pull_queue(author,repo,pr,reply,root,state) VALUES(?,?,?,?,?,?)",

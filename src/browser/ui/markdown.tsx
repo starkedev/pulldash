@@ -685,6 +685,7 @@ const commentTags = new Set([
   "video",
   "audio",
   "track",
+  "g-emoji",
 ]);
 
 function parseNode(node: Node, allowHtmlPreview: boolean): HtmlNode | null {

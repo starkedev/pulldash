@@ -30,3 +30,35 @@ Run the service under an unprivileged Linux account with Git and rootless Podman
 Codex gets the selected threads, eligible file paths and requested UTF-8 source blobs. One batch uses up to six proposal turns, with one extra attempt if a confirmed limit requires a new agy thread. The controller applies unique text replacements and new files to a private Git index. Hidden paths, deletions of entire files, binary patches and changes requiring external tools are unsupported. The controller passes review data through a temporary owner-only file in `~/.local/state/pulldash/requests` and keeps Git credentials out of the T3 command environment. It pushes a child of the verified head with an explicit lease.
 
 A fresh Claude thread receives the original concerns, selected requests and incremental diff. Inputs exceeding 512 KiB, including the combined review input, stop the run. Provider context limits can be lower. When T3 needs input, times out, reports an unrecognized error or returns an unexpected run, the group pauses. The T3 thread can remain active after a CLI timeout. Inspect T3 and the remote head before resuming. Each retry starts a fresh thread for that stage.
+
+## App recordings
+
+In Send to T3, ask for an interaction such as “Record opening /settings, selecting Notifications and turning on reminders.” Install the updated workflow with the worker. The fix proposal supplies steps, even for a recording without edits. Recording runs separately on the proposed checkout after any required checks. A recording failure appears in the footer and does not block an otherwise valid fix.
+
+Enable this per repository with an optional `record` command next to `image` and `command` in the repository map. The pinned image needs the app's offline dependencies, a startup script, Node, Playwright, its matching Chromium and FFmpeg binaries, and [record.mjs](record.mjs) installed beside Playwright under `/opt/recorder`. Use synthetic seed data. No host credentials, network or live services are available.
+
+For example, with an image-provided launcher that starts the app and returns once it is ready at `http://127.0.0.1:4173`, add this field.
+
+```json
+{
+  "record": "/opt/start-demo </dev/null >&2 && exec node /opt/recorder/record.mjs"
+}
+```
+
+The command receives up to 40 steps as JSON on stdin, starting with `["open","/path"]`. `RECORD_ORIGIN` lists the local sites steps may open, separated by spaces, and paths open on the first. `RECORD_STORAGE_STATE` optionally holds Playwright storage state as JSON, such as a demo user's session. Subsequent steps may open another path, click a CSS selector, fill a selector with text, or wait for a selector to become visible. Keep logs on stderr. Only base64 WebM goes to stdout, limited to 8 MiB decoded. A custom recorder can implement the same contract. Never evaluate steps as shell commands.
+
+The footer loads the video on demand through the authenticated agent route. SQLite retains the latest successful recording per PR, outside polling responses and GitHub replies. A new successful recording replaces the previous one.
+
+### Stayble sample
+
+Run `sh deploy/build-stayble-recorder.sh <checkout> <image-id>` on the worker host with a trusted, clean Stayble checkout prepared by its worktree setup and the ID of its existing Ubuntu test image. The build uses the local Node executable, Bun dependencies, generated API client and debug server. Install the matching Playwright Chromium headless shell and FFmpeg in the host Playwright cache first. The build downloads system libraries. Recording itself runs offline.
+
+Use the resulting full image ID for Stayble in the private repository map. Leave the check command unchanged and set `record` to `sh /opt/recorder/stayble-record.sh`. The launcher serves the proposed web source. The server, generated client and seed commands come from the image. Rebuild it for API, backend, seed or dependency changes.
+
+Each recording starts from the demo businesses that Stayble's staging resets to each morning, seeded afresh so dates are current. The build takes the commands from the checkout's `dev/seed.ts`. A recording contains no production data and nothing people entered on staging, and its changes are discarded afterwards. The seed includes the names and email addresses of the team members listed in that file, so team pages and some records show them.
+
+Paths open Kōwhai Kennels & Cattery, signed in as its sample owner. The login site, `http://login.localhost:4173/`, opens signed out.
+
+For example, ask Send to T3 to record opening `/customers`, waiting for Hemi Walker and opening that customer. For the sign-in page, ask it to open `http://login.localhost:4173/`, wait for `#email`, fill it with `invalid`, click `button[type=submit]` and wait for `#email-error`. The initial wait keeps startup out of the clip. The checked-in recorder uses the Playwright screencast API tested with Stayble’s Playwright 1.64.1.
+
+For a local check, set `PULLDASH_STAYBLE_CHECKOUT` to the prepared checkout and `PULLDASH_STAYBLE_IMAGE` to the resulting image ID. Run `bun test src/node/agent/runner.test.ts`. Set `PULLDASH_STAYBLE_VIDEOS` to a directory to keep the videos. The test exports the Git index to a temporary directory, so local databases and credentials stay outside the container.

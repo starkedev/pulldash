@@ -13,7 +13,7 @@ function fixture() {
       { repo, prefix: "feature/" },
       { repo: "org/other", prefix: "feature/" },
     ],
-    key: "worker",
+    verify: async () => false,
     token: "worker",
     origin: "https://example.org",
   };

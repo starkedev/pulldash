@@ -323,3 +323,12 @@ test("comment HTML keeps disclosure tables without active content on either rend
     expect(output).not.toMatch(/<script|<iframe|javascript:|onclick=/i);
   }
 });
+
+test("comment HTML keeps GitHub shortcode emoji", () => {
+  const output = renderWithProviders(
+    <Markdown html='<p>Ship it <g-emoji class="g-emoji" alias="rocket">🚀</g-emoji></p>'>
+      {"Ship it :rocket:"}
+    </Markdown>
+  );
+  expect(output).toContain("🚀");
+});

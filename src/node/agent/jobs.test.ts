@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
 import { Hono } from "hono";
+import { CheckFailed } from "./runner";
 import { ProviderPaused } from "./t3";
 import { Database } from "bun:sqlite";
 import { agentRoutes, createWorker, parseRepositories } from "./jobs";
@@ -7,12 +8,12 @@ const config = {
   repo: "owner/project",
   author: "owner",
   origin: "https://pull.example.org",
-  key: "fixture",
+  verify: async (token: string) => token === "fixture",
   token: "fixture",
   prefix: "feature/",
 };
 const headers = {
-  "X-Pulldash-Key": config.key,
+  "Cf-Access-Jwt-Assertion": "fixture",
   Origin: config.origin,
   "Content-Type": "application/json",
 };
@@ -54,22 +55,31 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     fork: false,
     author: config.author,
     stale: false,
+    preparationFails: false,
+    recording: undefined as import("./runner").Recording | undefined,
     paused: "",
     pushes: 0,
-    draft: false,
-    failPush: false,
-    losePush: false,
-    onTop: "",
-    history: [initial, fix, next],
-    hidden: "",
-    replies: [2, 4, 6, 8],
-    onComments: undefined as (() => Promise<unknown>) | undefined,
-    body: "please fix",
     oldHeadReads: 0,
     fallback: false,
     reuseThread: false,
     loseReview: false,
+    closed: false,
+    checksFail: false,
+    pushFails: "" as "" | "rejected" | "unanswered",
+    commits: undefined as string[] | undefined,
+    commitOnTop: false,
+    // What GitHub answers about a commit that was never pushed.
+    unknownCommit: 404,
+    noEdits: false,
+    afterFix: {} as { head?: string; closed?: boolean },
+    ignoreBaseline: false,
+    hold: undefined as { reached(): void; until: Promise<void> } | undefined,
+    reviews: [] as unknown[],
+    replies: [2, 4, 6, 8],
+    body: "please fix",
   };
+  const baselines: string[] = [];
+  const delivered = new Set([initial]);
   const prepared: string[] = [];
   const selected: unknown[] = [];
   const reviewed: string[] = [];
@@ -90,28 +100,41 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     ) {
       selected.push([_repo, profile]);
       prepared.push(context);
+      baselines.push(baseline);
+      if (state.checksFail) throw new CheckFailed(_repo);
+      if (state.preparationFails) throw Error("preparation failed");
       if (state.paused === "Codex") throw new ProviderPaused("Codex");
       if (state.stale) state.head = next;
+      const tip = state.noEdits ? head : state.tip;
       return {
         run: state.fallback ? { ...fixRun, provider: "agy" as const } : fixRun,
         summary: "summary",
-        tip: state.tip,
-        patch: baseline === state.tip ? "" : baseline + ".." + state.tip,
+        recording: state.recording,
+        tip,
+        patch: baseline === tip ? "" : baseline + ".." + tip,
+        baseline: state.ignoreBaseline ? head : baseline,
         async push() {
-          if (state.failPush) throw Error("rejected");
           state.pushes++;
+          if (state.pushFails === "rejected") throw Error("push failed");
           expect(state.head).toBe(head);
-          state.head = state.onTop || state.tip;
-          if (state.losePush) throw Error("connection lost");
+          state.head = state.tip;
+          delivered.add(state.tip);
+          if (state.commitOnTop) state.head = next;
+          if (state.pushFails) throw Error("connection lost");
+        },
+        // Runs between the last check before a push and the one after it.
+        dispose() {
+          Object.assign(state, state.afterFix);
         },
       };
     },
     async review(context: string, patch: string) {
-      expect(JSON.parse(context)[0]).toEqual({
-        path: "a",
-        finding: "finding",
-        requests: ["please fix"],
-      });
+      if (Array.isArray(JSON.parse(context)))
+        expect(JSON.parse(context)[0]).toEqual({
+          path: "a",
+          finding: "finding",
+          requests: ["please fix"],
+        });
       reviewed.push(patch);
       if (state.paused === "Claude") throw new ProviderPaused("Claude");
       if (state.paused === "agy") throw new ProviderPaused("agy");
@@ -131,15 +154,17 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
   };
   async function send(url: string, init: RequestInit) {
     const path = new URL(url).pathname;
-    const commits = state.history.slice(
-      0,
-      state.history.indexOf(state.head) + 1
-    );
+    const commits =
+      state.commits ??
+      [initial, fix, next].slice(
+        0,
+        [initial, fix, next].indexOf(state.head) + 1
+      );
     if (path.endsWith("/1")) {
       const lagging = state.pushes > 0 && state.oldHeadReads > 0;
       if (lagging) state.oldHeadReads--;
       return Response.json({
-        state: "open",
+        state: state.closed ? "closed" : "open",
         user: { login: state.author },
         head: {
           sha: lagging ? initial : state.head,
@@ -156,36 +181,55 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
         commits: commits.length,
       });
     }
+    if (path.includes("/commits/"))
+      return delivered.has(path.split("/").at(-1)!)
+        ? Response.json({})
+        : Response.json({}, { status: state.unknownCommit });
     if (path.endsWith("/commits"))
-      return Response.json(
-        commits.filter((sha) => sha !== state.hidden).map((sha) => ({ sha }))
-      );
+      return Response.json(commits.map((sha) => ({ sha })));
+    const { hold } = state;
+    if (hold && path.endsWith("/reviews")) {
+      state.hold = undefined;
+      hold.reached();
+      await hold.until;
+    }
     if (path.endsWith("/reviews"))
       return Response.json([
-        { id: 8, state: state.draft ? "PENDING" : "COMMENTED" },
+        { id: 88, state: "COMMENTED", body: "**Claude · Review** of abcd" },
+        { id: 89, state: "PENDING" },
+        ...state.reviews,
       ]);
-    if (path.endsWith("/comments")) {
-      const hook = state.onComments;
-      state.onComments = undefined;
-      await hook?.();
+    if (path.includes("/issues/"))
       return Response.json([
+        { id: 2, user: { login: "owner" }, body: "screenshots" },
+        { id: 7, user: { login: "someone" }, body: "ignore me" },
+      ]);
+    if (path.endsWith("/comments"))
+      return Response.json([
+        {
+          id: 99,
+          user: { login: "owner" },
+          pull_request_review_id: 89,
+          in_reply_to_id: 1,
+          body: "unsent draft",
+        },
         ...[1, 3].map((id) => ({
           id,
           original_commit_id: initial,
           path: "a",
           body: "finding",
+          user: { login: "owner" },
+          pull_request_review_id: 88,
           diff_hunk: "context",
         })),
         ...state.replies.map((id) => ({
           id,
           user: { login: state.login },
-          pull_request_review_id: 8,
           body: state.body,
           in_reply_to_id: id === 4 ? 3 : 1,
         })),
         ...posted,
       ]);
-    }
     if (init.method === "POST" && path.endsWith("/replies")) {
       const reply = {
         id: 100 + posted.length,
@@ -225,14 +269,53 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
           "/api/agent/status" + query + (summary ? "&summary=1" : ""),
           {
             headers: {
-              "X-Pulldash-Key": config.key,
+              "Cf-Access-Jwt-Assertion": "fixture",
               Referer: config.origin + "/project/1",
             },
           }
         )
       ).json()
     ).jobs[0];
+  const inbox = async () =>
+    await (await worker.app.request("/inbox" + query, { headers })).json();
+  const post = (path: string, body: unknown) =>
+    worker.app.request("/" + path, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+  // Submit everything in the inbox, then wait for the job to stop.
+  const sendAll = async (message = "") => {
+    const id = crypto.randomUUID();
+    const response = await post("send", {
+      repo: config.repo,
+      pr: 1,
+      id,
+      message,
+      ...(await inbox()),
+    });
+    expect(response.status).toBe(202);
+    await worker.settle();
+    return status();
+  };
+  const resume = async () => {
+    const { id, pauseId } = await status();
+    const response = await post("resume", {
+      repo: config.repo,
+      pr: 1,
+      id,
+      pauseId,
+    });
+    expect(response.status).toBe(200);
+    await worker.settle();
+    return status();
+  };
   return {
+    inbox,
+    post,
+    sendAll,
+    resume,
+    baselines,
     worker,
     selected,
     db,
@@ -252,7 +335,7 @@ test("only authenticated same-origin submissions with verified threads and head 
   ).toBe(404);
   for (const change of [
     { Origin: "https://other.invalid" },
-    { "X-Pulldash-Key": "wrong" },
+    { "Cf-Access-Jwt-Assertion": "wrong" },
   ])
     expect(
       (
@@ -365,7 +448,7 @@ test("resuming a failed publication requires the same authorized group", async (
     (
       await worker.app.request("/jobs", {
         method: "POST",
-        headers: { ...headers, "X-Pulldash-Key": "wrong" },
+        headers: { ...headers, "Cf-Access-Jwt-Assertion": "wrong" },
         body: JSON.stringify(group),
       })
     ).status
@@ -516,6 +599,7 @@ test("the repo file accepts only the five approved remotes with pinned checks", 
     { "starkedev/board": profile },
     { "aidan-starke/relay": profile },
     { "starkedev/relay": { ...profile, command: " " } },
+    { "starkedev/relay": { ...profile, record: 1 } },
     { "starkedev/sharedle": { ...profile, image: "latest" } },
   ])
     expect(() => parseRepositories(bad)).toThrow();
@@ -600,28 +684,529 @@ test("two repositories use independent checks, claims and review baselines for t
   });
   expect((await (await read(loom, "status")).json()).jobs[0].tip).toBe(fix);
 });
+test("send claims only human comments once, including overlapping GitHub IDs and standalone instructions", async () => {
+  const { worker, prepared, posted } = fixture();
+  const inbox = async () =>
+    await (await worker.app.request("/inbox" + query, { headers })).json();
+  const send = (payload: unknown) =>
+    worker.app.request("/send", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+  const first = {
+    repo: config.repo,
+    pr: 1,
+    id: crypto.randomUUID(),
+    ...(await inbox()),
+    message: "also check this",
+  };
+  expect(first.ids).toEqual([-2, 2, 4, 6, 8]);
+  expect((await send({ ...first, ids: [2] })).status).toBe(409);
+  expect((await send(first)).status).toBe(202);
+  await worker.settle();
+  expect((await send(first)).status).toBe(200);
+  expect(prepared).toHaveLength(1);
+  expect(prepared[0]).toContain("screenshots");
+  expect(prepared[0]).toContain("also check this");
+  expect(prepared[0]).not.toContain("ignore me");
+  expect(posted.length).toBe(0);
+  const next = { ...first, ...(await inbox()), id: crypto.randomUUID() };
+  expect(next.ids).toEqual([]);
+  expect((await send({ ...next, message: " " })).status).toBe(409);
+  expect((await send(next)).status).toBe(202);
+  await worker.settle();
+  expect(prepared).toHaveLength(2);
+  expect(posted.length).toBe(0);
+});
+test("comment-only sends retain the selection after a failed branch check", async () => {
+  const { worker, state, prepared } = fixture();
+  const data = {
+    repo: config.repo,
+    pr: 1,
+    id: crypto.randomUUID(),
+    head: initial,
+    ids: [-2, 2, 4, 6, 8],
+    message: "",
+  };
+  const send = () =>
+    worker.app.request("/send", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(data),
+    });
+  state.branch = "main";
+  expect((await send()).status).toBe(409);
+  state.branch = "feature/test";
+  expect((await send()).status).toBe(202);
+  await worker.settle();
+  expect(prepared).toHaveLength(1);
+});
 
-test("browser and CLI share one queue, previews reject edits and older actions survive the status limit", async () => {
+test("preparation failure releases inputs but replay of the same receipt cannot launch work", async () => {
+  const { worker, state, prepared } = fixture();
+  state.preparationFails = true;
+  const data = {
+    repo: config.repo,
+    pr: 1,
+    id: crypto.randomUUID(),
+    head: initial,
+    ids: [-2, 2, 4, 6, 8],
+    message: "private",
+  };
+  const send = () =>
+    worker.app.request("/send", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(data),
+    });
+  expect((await send()).status).toBe(202);
+  await worker.settle();
+  expect(await (await send()).json()).toMatchObject({ status: "failed" });
+  expect(prepared).toHaveLength(1);
+  expect(
+    await (await worker.app.request("/inbox" + query, { headers })).json()
+  ).toMatchObject({ ids: data.ids });
+});
+
+test("recordings require Access and an exact PR and job, outside polling and public replies", async () => {
+  const { worker, state, posted } = fixture();
+  const video = new TextEncoder().encode("private video");
+  state.recording = { video };
+  const id = crypto.randomUUID();
+  const data = {
+    repo: config.repo,
+    pr: 1,
+    id,
+    head: initial,
+    ids: [-2, 2, 4, 6, 8],
+    message: "Record the app",
+  };
+  expect(
+    (
+      await worker.app.request("/send", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(data),
+      })
+    ).status
+  ).toBe(202);
+  await worker.settle();
+  const path = "/recording" + query + "&id=" + id;
+  expect((await worker.app.request(path)).status).toBe(403);
+  for (const wrong of [path + "a", path.replace("pr=1", "pr=2")])
+    expect((await worker.app.request(wrong, { headers })).status).toBe(404);
+  const response = await worker.app.request(path, { headers });
+  expect(response.headers.get("content-type")).toBe("video/webm");
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(await response.bytes()).toEqual(video);
+  const status = await (
+    await worker.app.request("/status" + query + "&summary=1", { headers })
+  ).json();
+  expect(status.jobs[0].recorded).toBe(true);
+  expect(status.jobs[0].recording).toBeUndefined();
+  expect(posted).toEqual([]);
+});
+
+test("a baseline lost to a rebase falls back to the current head", async () => {
+  const { state, sendAll, submit, worker, baselines } = fixture();
+  await submit();
+  await worker.settle();
+  const rebased = "d".repeat(40);
+  state.head = rebased;
+  state.tip = next;
+  state.commits = [rebased];
+  const preflight = await worker.app.request(
+    "/preflight" + query + "&roots=1",
+    { headers }
+  );
+  expect((await preflight.json()).baseline).toBeNull();
+  const again = await submit({
+    ...group,
+    head: rebased,
+    baseline: rebased,
+    replies: [{ root: 1, reply: 6 }],
+  });
+  expect(again.status).toBe(202);
+  await worker.settle();
+
+  // Only the runner has the full history, so its choice is the one recorded.
+  const amended = "e".repeat(40);
+  state.head = amended;
+  state.tip = fix;
+  state.commits = [amended];
+  state.ignoreBaseline = true;
+  expect(await sendAll()).toMatchObject({ status: "done", baseline: amended });
+  expect(baselines).toEqual([initial, rebased, next]);
+});
+
+test("an ineligible PR has an empty inbox instead of an error", async () => {
+  const { state, inbox, post } = fixture();
+  for (const change of [{ closed: true }, { author: "someone" }]) {
+    Object.assign(state, { closed: false, author: config.author }, change);
+    expect(await inbox()).toMatchObject({ eligible: false, ids: [] });
+    const refused = await post("send", {
+      repo: config.repo,
+      pr: 1,
+      id: crypto.randomUUID(),
+      head: initial,
+      ids: [],
+      message: "check",
+    });
+    expect(refused.status).toBe(409);
+  }
+});
+
+test("resuming after an unconfirmed push follows the remote head", async () => {
+  const claimed = [-2, 2, 4, 6, 8];
+  // The push never landed: make the fix again and push it once.
+  {
+    const { state, sendAll, resume, inbox, prepared, posted } = fixture();
+    state.pushFails = "rejected";
+    expect(await sendAll()).toMatchObject({ status: "failed", tip: fix });
+    expect((await inbox()).ids).toEqual([]);
+    state.pushFails = "";
+    state.tip = next;
+    expect(await resume()).toMatchObject({ status: "done", tip: next });
+    expect(state.head).toBe(next);
+    expect(prepared).toHaveLength(2);
+    expect(posted).toHaveLength(4);
+    expect((await inbox()).ids).toEqual([]);
+  }
+  // It landed but the answer was lost: finish without another fix.
+  {
+    const { state, sendAll, resume, prepared } = fixture();
+    state.pushFails = "unanswered";
+    expect((await sendAll()).status).toBe("failed");
+    expect(await resume()).toMatchObject({ status: "done", tip: fix });
+    expect(state.pushes).toBe(1);
+    expect(prepared).toHaveLength(1);
+  }
+  // Someone else moved the branch: stop and give the comments back.
+  {
+    const { state, sendAll, resume, inbox, prepared } = fixture();
+    state.pushFails = "rejected";
+    await sendAll();
+    state.head = next;
+    // Only a definite answer shows that the fix is missing.
+    for (state.unknownCommit of [500, 403]) {
+      expect(await resume()).toMatchObject({
+        status: "failed",
+        retryable: true,
+      });
+      expect((await inbox()).ids).toEqual([]);
+    }
+    state.unknownCommit = 422;
+    const stopped = await resume();
+    expect(stopped).toMatchObject({ status: "failed", retryable: false });
+    expect(stopped.error).toContain("send the comments again");
+    expect((await inbox()).ids).toEqual(claimed);
+    expect(prepared).toHaveLength(1);
+  }
+  // The second attempt stops for an unknown reason: keep the claims and allow another.
+  {
+    const { state, sendAll, resume, inbox } = fixture();
+    state.pushFails = "rejected";
+    await sendAll();
+    state.preparationFails = true;
+    expect(await resume()).toMatchObject({ status: "failed", retryable: true });
+    expect((await inbox()).ids).toEqual([]);
+    state.preparationFails = false;
+    state.pushFails = "";
+    expect((await resume()).status).toBe("done");
+  }
+  // The second attempt fails its checks: the stale tip must not hold the claims.
+  {
+    const { state, sendAll, resume, inbox } = fixture();
+    state.pushFails = "rejected";
+    await sendAll();
+    state.checksFail = true;
+    const stopped = await resume();
+    expect(stopped).toMatchObject({ status: "failed", retryable: false });
+    expect(stopped.tip).toBeUndefined();
+    expect((await inbox()).ids).toEqual(claimed);
+  }
+  // A crash between saving the tip and pushing recovers the same way.
+  {
+    const { state, sendAll, status, start, db } = fixture();
+    state.pushFails = "rejected";
+    await sendAll();
+    state.pushFails = "";
+    db.run(
+      "UPDATE jobs SET state='running',data=json_set(data,'$.job.status','running')"
+    );
+    await start().settle();
+    expect(await status()).toMatchObject({ status: "done", tip: fix });
+  }
+});
+
+test("a newer group releases comments from an older one that never finished its fix", async () => {
+  const claimed = [-2, 2, 4, 6, 8];
+  for (const stop of ["paused", "failed"]) {
+    const { state, sendAll, inbox, post, status, worker, prepared } = fixture();
+    if (stop === "paused") state.paused = "Codex";
+    else state.pushFails = "rejected";
+    const old = await sendAll();
+    expect(old.status).toBe(stop);
+    expect((await inbox()).ids).toEqual([]);
+    state.paused = state.pushFails = "";
+    if (stop === "failed") {
+      state.unknownCommit = 500;
+      state.noEdits = true;
+      await sendAll("GitHub cannot say yet");
+      expect((await inbox()).ids).toEqual([]);
+      state.noEdits = false;
+      state.unknownCommit = 404;
+    }
+    const before = prepared.length;
+    await sendAll("newer");
+    expect((await inbox()).ids).toEqual(claimed);
+    await post("resume", {
+      repo: config.repo,
+      pr: 1,
+      id: old.id,
+      pauseId: old.pauseId,
+    });
+    await worker.settle();
+    expect(prepared).toHaveLength(before + 1);
+    state.tip = next;
+    await sendAll();
+    expect((await status()).replies).toHaveLength(5);
+    await worker.settle();
+    expect(prepared).toHaveLength(before + 2);
+    expect((await inbox()).ids).toEqual([]);
+  }
+  // A fix that reached the branch keeps its comments: they were handled.
+  for (const stop of ["paused", "failed"]) {
+    const { state, sendAll, inbox } = fixture();
+    if (stop === "paused") state.paused = "Claude";
+    else state.pushFails = "unanswered";
+    expect(await sendAll()).toMatchObject({ status: stop, tip: fix });
+    state.paused = state.pushFails = "";
+    await sendAll("newer");
+    expect((await inbox()).ids).toEqual([]);
+  }
+});
+
+test("a fix that landed keeps its comments when the branch moves on", async () => {
+  type Fixture = ReturnType<typeof fixture>;
+  const landed = async ({ state, sendAll }: Fixture) => {
+    state.pushFails = "unanswered";
+    await sendAll();
+    state.pushFails = "";
+  };
+  const cases: Record<string, (f: Fixture) => Promise<unknown>> = {
+    async "answer lost, then resumed"(f) {
+      await landed(f);
+      f.state.head = next;
+      const stopped = await f.resume();
+      expect(stopped).toMatchObject({ status: "failed", tip: fix });
+      expect(stopped.error).toStartWith("PR moved. Check the branch");
+    },
+    async "answer lost, then restarted"(f) {
+      await landed(f);
+      f.state.head = next;
+      f.db.run(
+        "UPDATE jobs SET state='running',data=json_set(data,'$.job.status','running')"
+      );
+      await f.start().settle();
+    },
+    async "answer lost, then rebased and resumed"(f) {
+      await landed(f);
+      f.state.head = "d".repeat(40);
+      f.state.commits = [f.state.head];
+      expect((await f.resume()).error).toStartWith("PR moved. Check");
+    },
+    async "answer lost, then rebased before a newer group"(f) {
+      await landed(f);
+      f.state.head = "d".repeat(40);
+      f.state.commits = [f.state.head];
+      f.state.tip = next;
+      await f.sendAll("newer");
+    },
+    async "answer lost, and GitHub serves the old PR"(f) {
+      f.state.oldHeadReads = 100;
+      f.state.commits = [initial];
+      await landed(f);
+      expect((await f.resume()).error).toContain("still updating");
+      await f.sendAll("newer");
+      f.state.oldHeadReads = 0;
+    },
+    async "answer lost, then two newer groups and a rebase"(f) {
+      await landed(f);
+      f.state.tip = next;
+      await f.sendAll("second");
+      f.state.commits = [next];
+      await f.sendAll("third");
+    },
+    async "push confirmed, then a commit and a rebase"(f) {
+      f.state.commitOnTop = true;
+      await f.sendAll();
+      f.state.commits = [next];
+      await f.resume();
+      f.state.tip = next;
+      await f.sendAll("newer");
+    },
+    async "push confirmed, but GitHub keeps serving the old head"(f) {
+      f.state.oldHeadReads = 100;
+      await f.sendAll();
+      expect((await f.resume()).error).toContain("still updating");
+      await f.sendAll("newer");
+      f.state.oldHeadReads = 0;
+    },
+  };
+  for (const [name, play] of Object.entries(cases)) {
+    const f = fixture();
+    await play(f);
+    const fixes = f.prepared.filter((p) => p.includes("please fix"));
+    expect([name, (await f.inbox()).ids, fixes.length]).toEqual([name, [], 1]);
+  }
+});
+
+test("an answer without edits gives its comments back if it was never posted", async () => {
+  const claimed = [-2, 2, 4, 6, 8];
+  // The branch moves before the answer is posted.
+  {
+    const { state, sendAll, inbox, posted } = fixture();
+    state.noEdits = true;
+    state.afterFix = { head: next };
+    expect(await sendAll()).toMatchObject({
+      status: "failed",
+      retryable: false,
+    });
+    expect(posted).toHaveLength(0);
+    expect((await inbox()).ids).toEqual(claimed);
+  }
+  // It stops for another reason, then a newer group ends its chance to resume.
+  for (const answered of [false, true]) {
+    const { state, sendAll, inbox } = fixture();
+    state.noEdits = true;
+    if (answered) state.lost = true;
+    else state.afterFix = { closed: true };
+    const stopped = await sendAll();
+    expect(stopped).toMatchObject({ status: "failed", retryable: true });
+    // Nothing was pushed, so nothing may say so.
+    if (!answered) expect(stopped.stage).toBe("Checking push");
+    state.closed = false;
+    state.afterFix = {};
+    expect((await inbox()).ids).toEqual([]);
+    await sendAll("newer");
+    expect((await inbox()).ids).toEqual(answered ? [] : claimed);
+  }
+});
+
+test("a retry during acceptance gets the first request's answer", async () => {
+  const { state, inbox, post, worker } = fixture();
+  const data = {
+    repo: config.repo,
+    pr: 1,
+    id: crypto.randomUUID(),
+    message: "do it",
+    ...(await inbox()),
+  };
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  state.hold = { reached: reached.resolve, until: release.promise };
+  const first = post("send", data);
+  await reached.promise;
+  // On its own the retry would now be refused, because the branch moved.
+  state.head = next;
+  const retry = post("send", data);
+  await inbox();
+  await inbox();
+  release.resolve();
+  expect([(await first).status, (await retry).status]).toEqual([202, 202]);
+  await worker.settle();
+});
+
+test("submitted review summaries are sent once without colliding with other comments", async () => {
+  const { state, sendAll, inbox, prepared, posted } = fixture();
+  const owner = { login: "owner" };
+  const summary = -(2 ** 52 + 2);
+  state.reviews = [
+    { id: 2, state: "COMMENTED", user: owner, body: "rename the module" },
+    { id: 90, state: "COMMENTED", user: owner, body: "" },
+    { id: 91, state: "COMMENTED", user: { login: "other" }, body: "untrusted" },
+    { id: 92, state: "PENDING", user: owner, body: "unfinished" },
+    { id: 93, state: "COMMENTED", user: owner, body: "**agy · Review** ok" },
+  ];
+  expect((await inbox()).ids).toEqual([-2, summary, 2, 4, 6, 8]);
+  expect((await sendAll()).status).toBe("done");
+  expect(prepared[0]).toContain("rename the module");
+  for (const text of ["untrusted", "unfinished", "agy · Review"])
+    expect(prepared[0]).not.toContain(text);
+  // Only inline threads can take a reply.
+  expect([...new Set(posted.map((p) => p.in_reply_to_id))]).toEqual([1, 3]);
+  expect((await inbox()).ids).toEqual([]);
+});
+
+test("a remade or released fix drops the recording of the earlier attempt", async () => {
+  const video = new TextEncoder().encode("video");
+  const played = { recording: { video }, shown: [true, undefined] };
+  const failed = {
+    recording: { error: "No app" },
+    shown: [undefined, "No app"],
+  };
+  for (const [first, second] of [
+    [played, failed],
+    [failed, played],
+  ]) {
+    const { state, sendAll, resume, worker } = fixture();
+    const shown = async (index = 0) => {
+      const response = await worker.app.request("/status" + query, { headers });
+      const { recorded, recordingError } = (await response.json()).jobs[index];
+      return [recorded, recordingError];
+    };
+    state.pushFails = "rejected";
+    state.recording = first.recording;
+    await sendAll();
+    expect(await shown()).toEqual(first.shown);
+    state.recording = second.recording;
+    await resume();
+    expect(await shown()).toEqual(second.shown);
+    // A newer group releases it, whichever way its recording went.
+    state.recording = undefined;
+    await sendAll("newer");
+    expect(await shown(1)).toEqual([undefined, undefined]);
+  }
+});
+
+// Queue both replies of the usual group and submit them as the CLI does.
+async function cliGroup() {
+  const f = fixture();
+  const s = f.worker.service;
+  const { repo } = config;
+  for (const { reply } of group.replies)
+    await s.change(repo, 1, reply, false, initial);
+  const start = async () => {
+    const { head, preview } = await s.preview(repo, 1, "a");
+    const id = await s.start(repo, 1, "a", head, preview);
+    await f.worker.settle();
+    return id;
+  };
+  return {
+    ...f,
+    s,
+    repo,
+    submitGroup: start,
+    queued: () => s.selection(repo, 1).replies,
+    job: () => s.jobs(repo, 1)[0],
+  };
+}
+
+test("CLI previews reject edits, and older jobs survive the status limit", async () => {
   const { worker, state, db } = fixture();
   const s = worker.service,
     repo = config.repo;
-  const change = async (reply: number, revision: number, remove = false) =>
-    worker.app.request("/queue", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ repo, pr: 1, reply, revision, remove }),
-    });
-  expect((await change(2, 0)).status).toBe(200);
+  await s.change(repo, 1, 2, false, initial);
   const first = await s.preview(repo, 1, "a");
   expect(first.replies).toMatchObject([
     { root: 1, reply: 2, body: "please fix" },
   ]);
-  expect((await change(4, 0)).status).toBe(409);
+  await expect(s.change(repo, 1, 4, false, next)).rejects.toThrow(
+    "Head changed"
+  );
   await s.change(repo, 1, 4, false, initial);
-  expect(
-    (await (await worker.app.request("/status" + query, { headers })).json())
-      .queue.replies
-  ).toEqual(group.replies);
   await s.change(repo, 1, 4, true, initial);
   expect(s.states(repo, 1).get(4)).toBe("removed");
   await expect(s.start(repo, 1, "a", initial, first.preview)).rejects.toThrow(
@@ -637,7 +1222,8 @@ test("browser and CLI share one queue, previews reject edits and older actions s
     "Preview changed"
   );
   const id = await s.start(repo, 1, "a", initial, current.preview);
-  expect(s.selection(repo, 1).replies).toHaveLength(0);
+  expect(s.selection(repo, 1).replies).toEqual([]);
+  expect(s.states(repo, 1).get(2)).toBe("submitted");
   await worker.settle();
   expect(state.pushes).toBe(1);
   await expect(s.change(repo, 1, 2, false, fix)).rejects.toThrow(
@@ -661,264 +1247,105 @@ test("browser and CLI share one queue, previews reject edits and older actions s
   });
   expect(JSON.stringify(s.jobs(repo, 1))).not.toContain("builder");
 });
-test("unconfirmed pushes stay distinct from a verified push with a failed publication", async () => {
-  for (const failPush of [true, false]) {
-    const { state, submit, worker } = fixture();
-    state.failPush = failPush;
-    state.lost = true;
-    await submit();
-    await worker.settle();
-    const job = worker.service.jobs(config.repo, 1)[0];
-    expect(job.status).toBe("failed");
-    expect(job.confirmedPush).toBe(failPush ? undefined : fix);
-  }
+
+test("the CLI queue and Send to T3 never submit the same comment twice", async () => {
+  const { s, repo, state, sendAll, inbox, queued, submitGroup } =
+    await cliGroup();
+  const stale = await s.preview(repo, 1, "a");
+  state.preparationFails = true;
+  await sendAll();
+  // The failed send gave everything back, to the browser and the queue.
+  expect(queued()).toEqual(group.replies);
+  expect((await inbox()).ids).toEqual([-2, 2, 4, 6, 8]);
+  state.preparationFails = false;
+  state.pushFails = "rejected";
+  await sendAll();
+  expect(queued()).toEqual([]);
+  expect(s.states(repo, 1).get(2)).toBe("submitted");
+  await expect(s.start(repo, 1, "a", initial, stale.preview)).rejects.toThrow();
+  await expect(s.change(repo, 1, 2, false, initial)).rejects.toThrow(
+    "Already submitted"
+  );
+  await expect(submitGroup()).rejects.toThrow("Select 1–30 threads");
 });
 
-test("a restart during preparation prepares again, or releases the comments if the branch moved", async () => {
-  for (const moved of [false, true]) {
-    const { worker, submit, status, state, prepared, posted, start, db } =
-      fixture();
-    state.paused = "Codex";
-    await submit();
-    await worker.settle();
-    state.paused = "";
-    if (moved) state.head = fix;
-    db.run(
-      "UPDATE jobs SET state='running',data=json_set(data,'$.job.status','running')"
-    );
-    await start().settle();
-    if (!moved) {
-      expect(await status()).toMatchObject({ status: "done", tip: fix });
-      expect(prepared).toHaveLength(2);
-      expect(state.pushes).toBe(1);
-      expect(posted).toHaveLength(4);
-      continue;
+test("a CLI group that never pushed returns its replies to the queue", async () => {
+  for (const stop of ["failure", "restart"]) {
+    const { state, submitGroup, queued, job, inbox, db, start } =
+      await cliGroup();
+    if (stop === "failure") state.checksFail = true;
+    else state.paused = "Codex";
+    await submitGroup();
+    if (stop === "restart") {
+      expect(queued()).toEqual([]);
+      db.run(
+        "UPDATE jobs SET state='running',data=json_set(data,'$.job.status','running')"
+      );
+      await start().settle();
     }
-    expect(await status()).toMatchObject({
-      status: "failed",
-      retryable: false,
-    });
-    expect((await status()).error).toContain("PR moved");
-    expect(prepared).toHaveLength(1);
-    expect(worker.service.selection(config.repo, 1).replies).toEqual(
-      group.replies
-    );
-    state.tip = next;
-    expect((await submit({ ...group, head: fix })).status).toBe(202);
-    await worker.settle();
-    expect((await status()).status).toBe("done");
+    expect(job()).toMatchObject({ status: "failed", retryable: false });
+    expect(queued()).toEqual(group.replies);
+    expect((await inbox()).ids).toContain(2);
+    Object.assign(state, { checksFail: false, paused: "" });
+    await submitGroup();
+    expect(job()).toMatchObject({ status: "done", confirmedPush: fix });
+    expect(queued()).toEqual([]);
   }
 });
 
-test("a rejected push is prepared again from the browser or CLI, keeping its claims until it lands", async () => {
-  for (const cli of [false, true]) {
-    const { worker, submit, status, state, prepared, posted } = fixture();
-    const retry = async (pauseId?: string) => {
-      if (cli)
-        await worker.service.restart(
-          config.repo,
-          1,
-          (await status()).id,
-          initial,
-          pauseId
-        );
-      else await submit({ ...group, pauseId });
-      await worker.settle();
-    };
-    state.failPush = true;
-    await submit();
-    await worker.settle();
-    await retry();
-    expect(await status()).toMatchObject({ status: "failed", retryable: true });
-    expect(worker.service.selection(config.repo, 1).replies).toEqual([]);
-    state.paused = "Codex";
-    await retry();
-    const paused = await status();
-    expect(paused).toMatchObject({ status: "paused", stage: "Codex fix" });
-    state.paused = "";
-    state.failPush = false;
-    await retry(paused.pauseId);
-    expect(await status()).toMatchObject({ status: "done", tip: fix });
-    expect(prepared).toHaveLength(4);
-    expect(state.pushes).toBe(1);
-    expect(posted).toHaveLength(4);
-  }
-});
-
-test("an unconfirmed push that landed is finished without another fix", async () => {
-  const { worker, submit, status, state, prepared, posted } = fixture();
-  state.losePush = true;
-  await submit();
+test("the CLI retries a rejected push and resumes a pause without giving up its replies", async () => {
+  const { s, repo, state, submitGroup, queued, job, worker, prepared, posted } =
+    await cliGroup();
+  state.pushFails = "rejected";
+  const id = await submitGroup();
+  expect(job()).toMatchObject({ status: "failed", retryable: true });
+  expect(job().confirmedPush).toBeUndefined();
+  expect(queued()).toEqual([]);
+  state.pushFails = "";
+  state.paused = "Claude";
+  await expect(s.restart(repo, 1, id, next)).rejects.toThrow("Head changed");
+  await s.restart(repo, 1, id, initial);
   await worker.settle();
-  expect((await status()).status).toBe("failed");
-  await submit();
+  const { status, pauseId, confirmedPush } = job();
+  expect({ status, confirmedPush }).toEqual({
+    status: "paused",
+    confirmedPush: fix,
+  });
+  state.paused = "";
+  await expect(s.restart(repo, 1, id, fix)).rejects.toThrow("Cannot restart");
+  await expect(s.restart(repo, 1, id, fix, "other")).rejects.toThrow(
+    "Cannot restart"
+  );
+  await s.restart(repo, 1, id, fix, pauseId);
   await worker.settle();
-  expect(await status()).toMatchObject({ status: "done", confirmedPush: fix });
-  expect(prepared).toHaveLength(1);
-  expect(state.pushes).toBe(1);
+  expect(job()).toMatchObject({ id, status: "done" });
+  expect(prepared).toHaveLength(2);
   expect(posted).toHaveLength(4);
 });
 
-test("resuming on an unexpected head stops, and gives comments back only when the fix did not land", async () => {
-  const landed = { tip: fix, moved: next, kept: true };
-  const rewritten = [initial, next];
-  const cases: (typeof landed &
-    Partial<ReturnType<typeof fixture>["state"]>)[] = [
-    { ...landed, failPush: true, history: rewritten, kept: false },
-    // The push returned or its commit is listed, then a commit went on top.
-    { ...landed, onTop: next, history: rewritten },
-    { ...landed, onTop: next, losePush: true },
-    // The list is missing a commit, so it proves nothing.
-    { ...landed, onTop: next, losePush: true, hidden: fix },
-    // The push was verified and a reply posted.
-    { ...landed, lost: true },
-    // The fix was removed on purpose.
-    { ...landed, lost: true, moved: initial },
-    // No change was needed, and a reply already says so.
-    { ...landed, lost: true, tip: initial, moved: fix },
-  ];
-  for (const { kept, moved, ...setup } of cases)
-    for (const crash of [false, true]) {
-      const { worker, submit, status, state, prepared, db, start } = fixture();
-      const s = worker.service;
-      Object.assign(state, setup);
-      await submit();
-      await worker.settle();
-      state.head = moved;
-      const { id } = await status();
-      if (crash) {
-        db.run(
-          "UPDATE jobs SET state='running',data=json_set(data,'$.job.status','running')"
-        );
-        await start().settle();
-      } else {
-        await s.restart(config.repo, 1, id, moved);
-        await worker.settle();
-      }
-      expect(s.jobs(config.repo, 1)[0]).toMatchObject({
-        id,
-        status: "failed",
-        retryable: kept,
-        error: expect.stringMatching(/PR moved|Incomplete/),
-      });
-      expect(prepared).toHaveLength(1);
-      const owners = () => db.query("SELECT DISTINCT job FROM claims").all();
-      if (kept) {
-        expect(s.selection(config.repo, 1).replies).toEqual([]);
-        expect(owners()).toEqual([{ job: id }]);
-        state.head = setup.tip;
-        await submit();
-        await worker.settle();
-        expect(await status()).toMatchObject({ id, status: "done" });
-        expect(prepared).toHaveLength(1);
-        continue;
-      }
-      expect(s.selection(config.repo, 1).replies).toEqual(group.replies);
-      await expect(s.restart(config.repo, 1, id, moved)).rejects.toThrow(
-        "Cannot restart"
-      );
-      state.failPush = false;
-      const again = { ...group, head: moved };
-      expect((await submit(again)).status).toBe(202);
-      expect((await submit(again)).status).toBe(200);
-      await worker.settle();
-      expect(prepared).toHaveLength(2);
-      expect(owners()).toEqual([{ job: (await status()).id }]);
-      expect(owners()).not.toEqual([{ job: id }]);
-    }
-});
-
-test("a landed earlier attempt keeps its claims after a later attempt is rejected", async () => {
-  const { worker, submit, status, state, db } = fixture();
-  state.failPush = true;
-  await submit();
-  await worker.settle();
-  state.tip = "d".repeat(40);
-  await submit();
-  await worker.settle();
-  state.head = next;
-  await submit();
-  await worker.settle();
-  expect(await status()).toMatchObject({ status: "failed", retryable: true });
-  expect(db.query("SELECT reply FROM claims").all()).toHaveLength(2);
-});
-
-test("a newer group gives back the replies of an older one unless its fix landed", async () => {
-  for (const { kept, during, unanswered, ...setup } of [
-    { failPush: true, kept: false },
-    { paused: "Codex", kept: false },
-    // No change was needed, but nobody was told. The tip is the original head.
-    { failPush: true, kept: false, unanswered: true },
-    { losePush: true, kept: true },
-    { paused: "Claude", kept: true },
-    // The older group runs again while the newer one reads the commit list.
-    { failPush: true, kept: true, during: true },
-  ]) {
-    const { worker, submit, status, state, db } = fixture();
-    const s = worker.service;
-    Object.assign(state, setup);
-    await submit();
-    await worker.settle();
-    if (unanswered)
-      db.run("UPDATE jobs SET data=json_set(data,'$.job.tip',?)", [initial]);
-    const older = await status();
-    Object.assign(state, { failPush: false, losePush: false, paused: "" });
-    if (during)
-      state.onComments = async () => {
-        state.losePush = true;
-        await submit();
-        await worker.settle();
-      };
-    const newer = {
-      ...group,
-      head: state.head,
-      replies: [{ root: 1, reply: 6 }],
-    };
-    expect((await submit(newer)).status).toBe(202);
-    // The newer group stops at once when the branch moved under it.
-    const queued = s.selection(config.repo, 1).replies;
-    expect(queued.filter((r) => r.reply !== 6)).toEqual(
-      kept ? [] : group.replies
-    );
-    expect(
-      db.query("SELECT reply FROM claims WHERE job=?").all(older.id)
-    ).toHaveLength(kept ? 2 : 0);
-    await worker.settle();
-    if (!kept)
-      expect(s.jobs(config.repo, 1)[1]).toMatchObject({
-        status: "failed",
-        retryable: false,
-        pauseId: undefined,
-        error: expect.stringContaining("newer group"),
-      });
+test("a newer send returns an unlanded CLI group's replies to the queue", async () => {
+  for (const pushFails of ["rejected", "unanswered"] as const) {
+    const { state, submitGroup, queued, sendAll } = await cliGroup();
+    state.pushFails = pushFails;
+    await submitGroup();
+    state.pushFails = "";
+    state.tip = next;
+    state.commits = [initial, fix, next];
+    await sendAll("carry on");
+    expect(queued()).toEqual(pushFails === "rejected" ? group.replies : []);
   }
 });
 
-test("replies an earlier version stranded return to the queue once", async () => {
-  const { worker, submit, state, db, start } = fixture();
-  state.paused = "Codex";
-  await submit();
-  await worker.settle();
-  db.run(
-    "UPDATE jobs SET state='failed',data=json_set(data,'$.job.status','failed','$.job.retryable',json('false'),'$.job.error','Interrupted before push. Inspect and start a new group.')"
-  );
-  const s = start().service;
-  expect(s.selection(config.repo, 1).replies).toEqual(group.replies);
-  await s.change(config.repo, 1, 2, true);
-  start();
-  expect(s.selection(config.repo, 1).replies).toEqual([group.replies[1]]);
-});
-
-test("a queue past the group limit sends the first 30 and keeps the rest", async () => {
+test("a CLI queue past the group limit sends the first 30 and keeps the rest", async () => {
   const { worker, state, db } = fixture();
   const s = worker.service;
-  state.tip = initial;
   state.replies = Array.from({ length: 32 }, (_, i) => 50 + i);
   for (const reply of state.replies)
     db.run(
       "INSERT INTO pull_queue(author,repo,pr,reply,root,state) VALUES('owner',?,1,?,1,'queued')",
       [config.repo, reply]
     );
+  state.noEdits = true;
   const { preview, replies } = await s.preview(config.repo, 1, "a");
   expect(replies).toHaveLength(30);
   await s.start(config.repo, 1, "a", initial, preview);
@@ -929,12 +1356,29 @@ test("a queue past the group limit sends the first 30 and keeps the rest", async
   ]);
 });
 
-test("draft replies stay out of both the shared queue and worker context", async () => {
-  const { state, worker, submit, prepared } = fixture();
-  state.draft = true;
-  await expect(
-    worker.service.change(config.repo, 1, 2, false, initial)
-  ).rejects.toThrow("published reply");
-  expect((await submit()).status).toBe(409);
-  expect(prepared).toEqual([]);
+test("draft replies stay out of the CLI queue and the worker's context", async () => {
+  const { s, repo, submitGroup, prepared } = await cliGroup();
+  await expect(s.change(repo, 1, 99, false, initial)).rejects.toThrow(
+    "published reply"
+  );
+  await submitGroup();
+  expect(prepared[0]).toContain("please fix");
+  expect(prepared[0]).not.toContain("unsent draft");
+});
+
+test("Send to T3 leaves out comments a CLI agent posted, unless they are queued", async () => {
+  const { worker, state, posted, inbox } = fixture();
+  const body = "**Pull agent**\n\nCheck the empty case.";
+  const user = { login: config.author };
+  posted.push({ id: 50, in_reply_to_id: 1, body, user });
+  state.reviews.push({ id: 90, user, state: "COMMENTED", body });
+  expect((await inbox()).ids).toEqual([-2, 2, 4, 6, 8]);
+  const { replies } = await worker.service.change(
+    config.repo,
+    1,
+    50,
+    false,
+    initial
+  );
+  expect(replies).toEqual([{ root: 1, reply: 50 }]);
 });
