@@ -59,7 +59,7 @@ pull jobs resume pulldash 5 example-job-id
 pull jobs retry pulldash 5 example-job-id
 ```
 
-Use the ID of your published reply. Removing it from the queue leaves the comment intact. With replies queued, inspect the dry run and pass the exact preview value to submit. Submission permits a push to the PR branch and a follow-up review. Refresh the preview after changes. A failed job can already have pushed a commit. A retry checks the branch first. It finishes a fix that landed and prepares a new one if the branch is unchanged. If the branch moved, the job stops. Its replies return to the queue only if the push was never confirmed. Replies whose fix was confirmed are never sent again. Resume only a paused job. Watch prints changed snapshots for at most 300 polls. Ctrl+C stops the watch and leaves the job running.
+Use the ID of your published reply. Removing it from the queue leaves the comment intact. With replies queued, inspect the dry run and pass the exact preview value to submit. Submission permits a push to the PR branch and a follow-up review. Refresh the preview after changes. A failed job can already have pushed a commit. A retry checks the branch first. It finishes a fix that landed and prepares a new one if the branch is unchanged. If the branch moved, the job stops. Its replies return to the queue only if the push is not known to have succeeded and the PR's commits do not include the fix. Submitting a newer group returns the replies of an older stopped group by the same rule. One group holds 30 replies. Any more stay queued for the next one. Resume only a paused job. Watch prints changed snapshots for at most 300 polls. Ctrl+C stops the watch and leaves the job running.
 
 ## Retries and errors
 

@@ -6,6 +6,7 @@ import {
   agentLabels,
   AgentProvider,
   createJobLog,
+  nextBatch,
   reconcileQueue,
   remaining,
   AgentPatch,
@@ -37,6 +38,10 @@ test("a restored queue drops only acknowledged reply IDs and keeps new work in t
     ],
   };
   expect(remaining(group, [])).toBe(group);
+  const full = Array.from({ length: 32 }, (_, i) => ({ root: 1, reply: i }));
+  expect(nextBatch({ ...group, replies: full }).replies).toEqual(
+    full.slice(0, 30)
+  );
   expect(remaining(group, [job]).replies).toEqual([]);
   const next = { root: 1, reply: 5 };
   expect(
@@ -98,8 +103,10 @@ test("a stale full diff permits resuming only the saved review", () => {
     );
   expect(render("Codex fix")).toContain("Retry fix");
   expect(render("Codex fix")).toContain(" disabled=");
-  expect(render("Claude review")).toContain("Resume review");
-  expect(render("Claude review")).not.toContain(" disabled=");
+  for (const stage of ["Claude review", "Claude reviewing changes"]) {
+    expect(render(stage)).toContain("Resume review");
+    expect(render(stage)).not.toContain(" disabled=");
+  }
 });
 
 test("a focus check compares against the jobs accepted last", () => {

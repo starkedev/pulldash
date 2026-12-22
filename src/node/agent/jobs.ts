@@ -72,6 +72,10 @@ type RecordData = {
   summary?: string;
   findings?: string;
   pending?: { root: number; body: string };
+  // The push returned, or its commit was seen on the PR.
+  pushed?: boolean;
+  // Tips from earlier attempts whose push was not confirmed.
+  attempts?: string[];
 };
 type Comment = {
   pull_request_review_id?: number | null;
@@ -93,6 +97,20 @@ function positive(n: unknown): n is number {
 }
 function sha(value: unknown) {
   return typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
+}
+// Pass a complete commit list. A fix that landed is never prepared again, and
+// its replies are never given back. A tip equal to the head carries no fix.
+function hasLanded(record: RecordData, commits: string[] = []) {
+  const j = record.job;
+  record.pushed ||= [...(record.attempts ?? []), j.tip].some(
+    (tip) => tip && tip !== j.head && commits.includes(tip)
+  );
+  return !!(
+    record.pushed ||
+    j.confirmedPush ||
+    j.comments.length ||
+    record.pending
+  );
 }
 function rootsOf(replies: Reply[]) {
   return [...new Set(replies.map((r) => r.root))];
@@ -199,12 +217,7 @@ function github(
       await list<{ id: number; state: string }>(pr, "reviews")
     );
   }
-  async function inspect(pr: number, roots: number[]) {
-    check(
-      roots.length > 0 && roots.length <= 30 && roots.every(positive),
-      "Select 1–30 threads."
-    );
-    const info = await pull(pr);
+  async function commitList(pr: number, info: { head: string; count: number }) {
     const commits = (await list<{ sha: string }>(pr, "commits")).map(
       (c) => c.sha
     );
@@ -214,6 +227,15 @@ function github(
         commits.at(-1) === info.head,
       "Incomplete or changed commit history."
     );
+    return commits;
+  }
+  async function inspect(pr: number, roots: number[]) {
+    check(
+      roots.length > 0 && roots.length <= 30 && roots.every(positive),
+      "Select 1–30 threads."
+    );
+    const info = await pull(pr);
+    const commits = await commitList(pr, info);
     const comments = await publishedComments(pr);
     const threads = roots.map((root) => {
       const first = comments.find((c) => c.id === root && !c.in_reply_to_id);
@@ -234,6 +256,7 @@ function github(
   }
   return {
     pull,
+    commitList,
     inspect,
     comments: publishedComments,
     reply: (pr: number, root: number, body: string) =>
@@ -281,8 +304,19 @@ function history(db: Database, repo: string) {
     save,
     insert,
     release: (id: string) =>
-      db.run("DELETE FROM claims WHERE repo=? AND job=?", [repo, id]),
+      db
+        .query<{ reply: number }, [string, string]>(
+          "DELETE FROM claims WHERE repo=? AND job=? RETURNING reply"
+        )
+        .all(repo, id)
+        .map((row) => row.reply),
     active: () => records("state='running'"),
+    // Stopped groups that still hold replies.
+    stopped: () =>
+      records(
+        "state IN ('paused','failed') AND id IN (SELECT job FROM claims WHERE repo=?)",
+        repo
+      ),
     recent: (pr: number, summary = false, all = false) => {
       // Keep patches and private thread context out of polling responses.
       const projection = summary
@@ -344,6 +378,12 @@ export function createWorker(
     check(selected, "Invalid repository.");
     return selected;
   }
+  // Requeue only the replies this job still held.
+  const giveBack = db.transaction(({ job }: RecordData) => {
+    const freed = repository(job.repo).store.release(job.id);
+    for (const r of job.replies)
+      if (freed.includes(r.reply)) queue.mark(job.repo, job.pr, r, "queued");
+  });
   const active = new Set<Promise<void>>();
   async function run(record: RecordData) {
     const j = record.job;
@@ -373,12 +413,12 @@ export function createWorker(
       const current = await latest(j.tip !== j.head);
       const sameBranch = current.branch === record.branch;
       if (sameBranch && current.head === j.tip) return true;
-      // These replies were answered. Keep the claims so no second fix runs.
-      check(
-        !j.confirmedPush && !j.comments.length && !record.pending,
-        "PR moved after this group finished its fix. Its replies will not be sent again. Check the branch."
-      );
+      const moved =
+        "PR moved after this group finished its fix. Its replies will not be sent again. Check the branch.";
+      check(!hasLanded(record), moved);
       if (sameBranch && current.head === j.head) return false;
+      // An unreadable or incomplete list stops here, with the claims kept.
+      check(!hasLanded(record, await gh.commitList(j.pr, current)), moved);
       throw new Moved(
         "PR moved after this fix was prepared. Check the branch, then submit the queued comments again."
       );
@@ -465,11 +505,16 @@ export function createWorker(
           );
           await verify(j.head);
           j.fixRun = result.run;
+          if (j.tip) record.attempts = [...(record.attempts ?? []), j.tip];
           j.tip = result.tip;
           j.patch = result.patch;
           record.summary = result.summary;
           checkpoint("Checking push");
-          if (j.tip !== j.head) await result.push();
+          if (j.tip !== j.head) {
+            await result.push();
+            record.pushed = true;
+            store.save(record);
+          }
         } finally {
           await result.dispose?.();
         }
@@ -539,9 +584,7 @@ export function createWorker(
             ". Inspect the PR and worker configuration.";
       db.transaction(() => {
         store.save(record);
-        if (j.retryable) return;
-        store.release(j.id);
-        for (const r of j.replies) queue.mark(j.repo, j.pr, r, "queued");
+        if (!j.retryable) giveBack(record);
       })();
     }
   }
@@ -550,6 +593,9 @@ export function createWorker(
     active.add(task);
   }
   for (const [repo, { store }] of repositories) {
+    // Earlier versions kept the replies of groups that failed before any push.
+    for (const record of store.stopped())
+      if (record.job.status === "failed" && !record.job.tip) giveBack(record);
     for (const record of store.active()) {
       check(record.job.repo === repo, "Inconsistent stored repository.");
       launch(record);
@@ -666,9 +712,9 @@ export function createWorker(
         );
         prior.job.status = "running";
         if (paused)
-          prior.job.stage = prior.job.stage.endsWith(" fix")
-            ? "Preparing fix"
-            : "Reviewing changes";
+          prior.job.stage = prior.job.stage.includes(" review")
+            ? "Reviewing changes"
+            : "Preparing fix";
         delete prior.job.pauseId;
         delete prior.job.retryable;
         delete prior.job.error;
@@ -678,6 +724,7 @@ export function createWorker(
       return { job: prior.job, created: false };
     }
     check(input.pauseId === undefined, "Unknown paused group.");
+    const stopped = store.stopped().map((r) => JSON.stringify(r));
     const info = await gh.inspect(pr, rootsOf(replies));
     check(
       head === info.head &&
@@ -743,6 +790,20 @@ export function createWorker(
       db.transaction(() => {
         store.insert(record);
         for (const r of replies) queue.mark(repo, pr, r, "submitted");
+        for (const older of store.stopped()) {
+          // The commit list predates any attempt made since it was read.
+          if (older.job.pr !== pr || !stopped.includes(JSON.stringify(older)))
+            continue;
+          if (!hasLanded(older, info.commits)) {
+            older.job.status = "failed";
+            older.job.retryable = false;
+            older.job.error =
+              "A newer group replaced this one. Its replies are back in the queue.";
+            delete older.job.pauseId;
+            giveBack(older);
+          }
+          store.save(older);
+        }
       })();
     } catch {
       throw new Problem("PR busy or reply already submitted. Refresh status.");
@@ -764,6 +825,11 @@ export function createWorker(
     const { revision, replies } = queue.read(repo, pr);
     return { revision, replies: replies.sort((a, b) => a.reply - b.reply) };
   }
+  // Returned replies can take the queue past one group. The rest stay queued.
+  function batch(repo: string, pr: number) {
+    const { revision, replies } = selection(repo, pr);
+    return { revision, replies: replies.slice(0, 30) };
+  }
   async function preview(
     repo: string,
     pr: number,
@@ -771,7 +837,7 @@ export function createWorker(
     base?: string
   ) {
     const { gh, store } = repository(repo);
-    const { replies, revision } = selection(repo, pr);
+    const { replies, revision } = batch(repo, pr);
     const info = await gh.inspect(pr, rootsOf(replies));
     const baseline =
       store.baseline(pr) ?? base ?? info.suggested ?? info.commits[0];
@@ -849,7 +915,7 @@ export function createWorker(
     preview: string
   ) {
     const baseline = preview.split(".")[0];
-    const { replies } = selection(repo, pr);
+    const { replies } = batch(repo, pr);
     return (
       await submit(
         { repo, pr, head, baseline, replies },

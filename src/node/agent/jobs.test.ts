@@ -59,6 +59,11 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     draft: false,
     failPush: false,
     losePush: false,
+    onTop: "",
+    history: [initial, fix, next],
+    hidden: "",
+    replies: [2, 4, 6, 8],
+    onComments: undefined as (() => Promise<unknown>) | undefined,
     body: "please fix",
     oldHeadReads: 0,
     fallback: false,
@@ -96,7 +101,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
           if (state.failPush) throw Error("rejected");
           state.pushes++;
           expect(state.head).toBe(head);
-          state.head = state.tip;
+          state.head = state.onTop || state.tip;
           if (state.losePush) throw Error("connection lost");
         },
       };
@@ -126,9 +131,9 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
   };
   async function send(url: string, init: RequestInit) {
     const path = new URL(url).pathname;
-    const commits = [initial, fix, next].slice(
+    const commits = state.history.slice(
       0,
-      [initial, fix, next].indexOf(state.head) + 1
+      state.history.indexOf(state.head) + 1
     );
     if (path.endsWith("/1")) {
       const lagging = state.pushes > 0 && state.oldHeadReads > 0;
@@ -152,12 +157,17 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
       });
     }
     if (path.endsWith("/commits"))
-      return Response.json(commits.map((sha) => ({ sha })));
+      return Response.json(
+        commits.filter((sha) => sha !== state.hidden).map((sha) => ({ sha }))
+      );
     if (path.endsWith("/reviews"))
       return Response.json([
         { id: 8, state: state.draft ? "PENDING" : "COMMENTED" },
       ]);
-    if (path.endsWith("/comments"))
+    if (path.endsWith("/comments")) {
+      const hook = state.onComments;
+      state.onComments = undefined;
+      await hook?.();
       return Response.json([
         ...[1, 3].map((id) => ({
           id,
@@ -166,7 +176,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
           body: "finding",
           diff_hunk: "context",
         })),
-        ...[2, 4, 6, 8].map((id) => ({
+        ...state.replies.map((id) => ({
           id,
           user: { login: state.login },
           pull_request_review_id: 8,
@@ -175,6 +185,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
         })),
         ...posted,
       ]);
+    }
     if (init.method === "POST" && path.endsWith("/replies")) {
       const reply = {
         id: 100 + posted.length,
@@ -748,57 +759,174 @@ test("an unconfirmed push that landed is finished without another fix", async ()
   expect(posted).toHaveLength(4);
 });
 
-test("resuming on an unexpected head stops, and only an unconfirmed push gives its comments back", async () => {
-  for (const { tip, moved, answered } of [
-    { tip: fix, moved: next, answered: false },
-    { tip: fix, moved: next, answered: true },
+test("resuming on an unexpected head stops, and gives comments back only when the fix did not land", async () => {
+  const landed = { tip: fix, moved: next, kept: true };
+  const rewritten = [initial, next];
+  const cases: (typeof landed &
+    Partial<ReturnType<typeof fixture>["state"]>)[] = [
+    { ...landed, failPush: true, history: rewritten, kept: false },
+    // The push returned or its commit is listed, then a commit went on top.
+    { ...landed, onTop: next, history: rewritten },
+    { ...landed, onTop: next, losePush: true },
+    // The list is missing a commit, so it proves nothing.
+    { ...landed, onTop: next, losePush: true, hidden: fix },
+    // The push was verified and a reply posted.
+    { ...landed, lost: true },
     // The fix was removed on purpose.
-    { tip: fix, moved: initial, answered: true },
+    { ...landed, lost: true, moved: initial },
     // No change was needed, and a reply already says so.
-    { tip: initial, moved: fix, answered: true },
-  ]) {
-    const { worker, submit, status, state, prepared, db } = fixture();
-    const s = worker.service;
-    state.tip = tip;
-    state.lost = answered;
-    state.failPush = !answered;
-    await submit();
-    await worker.settle();
-    state.head = moved;
-    const { id } = await status();
-    await s.restart(config.repo, 1, id, moved);
-    await worker.settle();
-    expect(s.jobs(config.repo, 1)[0]).toMatchObject({
-      id,
-      status: "failed",
-      retryable: answered,
-      error: expect.stringContaining("PR moved"),
-    });
-    expect(prepared).toHaveLength(1);
-    const owners = () => db.query("SELECT DISTINCT job FROM claims").all();
-    if (answered) {
-      expect(s.selection(config.repo, 1).replies).toEqual([]);
-      expect(owners()).toEqual([{ job: id }]);
-      state.head = tip;
+    { ...landed, lost: true, tip: initial, moved: fix },
+  ];
+  for (const { kept, moved, ...setup } of cases)
+    for (const crash of [false, true]) {
+      const { worker, submit, status, state, prepared, db, start } = fixture();
+      const s = worker.service;
+      Object.assign(state, setup);
       await submit();
       await worker.settle();
-      expect(await status()).toMatchObject({ id, status: "done" });
+      state.head = moved;
+      const { id } = await status();
+      if (crash) {
+        db.run(
+          "UPDATE jobs SET state='running',data=json_set(data,'$.job.status','running')"
+        );
+        await start().settle();
+      } else {
+        await s.restart(config.repo, 1, id, moved);
+        await worker.settle();
+      }
+      expect(s.jobs(config.repo, 1)[0]).toMatchObject({
+        id,
+        status: "failed",
+        retryable: kept,
+        error: expect.stringMatching(/PR moved|Incomplete/),
+      });
       expect(prepared).toHaveLength(1);
-      continue;
+      const owners = () => db.query("SELECT DISTINCT job FROM claims").all();
+      if (kept) {
+        expect(s.selection(config.repo, 1).replies).toEqual([]);
+        expect(owners()).toEqual([{ job: id }]);
+        state.head = setup.tip;
+        await submit();
+        await worker.settle();
+        expect(await status()).toMatchObject({ id, status: "done" });
+        expect(prepared).toHaveLength(1);
+        continue;
+      }
+      expect(s.selection(config.repo, 1).replies).toEqual(group.replies);
+      await expect(s.restart(config.repo, 1, id, moved)).rejects.toThrow(
+        "Cannot restart"
+      );
+      state.failPush = false;
+      const again = { ...group, head: moved };
+      expect((await submit(again)).status).toBe(202);
+      expect((await submit(again)).status).toBe(200);
+      await worker.settle();
+      expect(prepared).toHaveLength(2);
+      expect(owners()).toEqual([{ job: (await status()).id }]);
+      expect(owners()).not.toEqual([{ job: id }]);
     }
-    expect(s.selection(config.repo, 1).replies).toEqual(group.replies);
-    await expect(s.restart(config.repo, 1, id, moved)).rejects.toThrow(
-      "Cannot restart"
-    );
-    state.failPush = false;
-    const again = { ...group, head: moved };
-    expect((await submit(again)).status).toBe(202);
-    expect((await submit(again)).status).toBe(200);
+});
+
+test("a landed earlier attempt keeps its claims after a later attempt is rejected", async () => {
+  const { worker, submit, status, state, db } = fixture();
+  state.failPush = true;
+  await submit();
+  await worker.settle();
+  state.tip = "d".repeat(40);
+  await submit();
+  await worker.settle();
+  state.head = next;
+  await submit();
+  await worker.settle();
+  expect(await status()).toMatchObject({ status: "failed", retryable: true });
+  expect(db.query("SELECT reply FROM claims").all()).toHaveLength(2);
+});
+
+test("a newer group gives back the replies of an older one unless its fix landed", async () => {
+  for (const { kept, during, unanswered, ...setup } of [
+    { failPush: true, kept: false },
+    { paused: "Codex", kept: false },
+    // No change was needed, but nobody was told. The tip is the original head.
+    { failPush: true, kept: false, unanswered: true },
+    { losePush: true, kept: true },
+    { paused: "Claude", kept: true },
+    // The older group runs again while the newer one reads the commit list.
+    { failPush: true, kept: true, during: true },
+  ]) {
+    const { worker, submit, status, state, db } = fixture();
+    const s = worker.service;
+    Object.assign(state, setup);
+    await submit();
     await worker.settle();
-    expect(prepared).toHaveLength(2);
-    expect(owners()).toEqual([{ job: (await status()).id }]);
-    expect(owners()).not.toEqual([{ job: id }]);
+    if (unanswered)
+      db.run("UPDATE jobs SET data=json_set(data,'$.job.tip',?)", [initial]);
+    const older = await status();
+    Object.assign(state, { failPush: false, losePush: false, paused: "" });
+    if (during)
+      state.onComments = async () => {
+        state.losePush = true;
+        await submit();
+        await worker.settle();
+      };
+    const newer = {
+      ...group,
+      head: state.head,
+      replies: [{ root: 1, reply: 6 }],
+    };
+    expect((await submit(newer)).status).toBe(202);
+    // The newer group stops at once when the branch moved under it.
+    const queued = s.selection(config.repo, 1).replies;
+    expect(queued.filter((r) => r.reply !== 6)).toEqual(
+      kept ? [] : group.replies
+    );
+    expect(
+      db.query("SELECT reply FROM claims WHERE job=?").all(older.id)
+    ).toHaveLength(kept ? 2 : 0);
+    await worker.settle();
+    if (!kept)
+      expect(s.jobs(config.repo, 1)[1]).toMatchObject({
+        status: "failed",
+        retryable: false,
+        pauseId: undefined,
+        error: expect.stringContaining("newer group"),
+      });
   }
+});
+
+test("replies an earlier version stranded return to the queue once", async () => {
+  const { worker, submit, state, db, start } = fixture();
+  state.paused = "Codex";
+  await submit();
+  await worker.settle();
+  db.run(
+    "UPDATE jobs SET state='failed',data=json_set(data,'$.job.status','failed','$.job.retryable',json('false'),'$.job.error','Interrupted before push. Inspect and start a new group.')"
+  );
+  const s = start().service;
+  expect(s.selection(config.repo, 1).replies).toEqual(group.replies);
+  await s.change(config.repo, 1, 2, true);
+  start();
+  expect(s.selection(config.repo, 1).replies).toEqual([group.replies[1]]);
+});
+
+test("a queue past the group limit sends the first 30 and keeps the rest", async () => {
+  const { worker, state, db } = fixture();
+  const s = worker.service;
+  state.tip = initial;
+  state.replies = Array.from({ length: 32 }, (_, i) => 50 + i);
+  for (const reply of state.replies)
+    db.run(
+      "INSERT INTO pull_queue(author,repo,pr,reply,root,state) VALUES('owner',?,1,?,1,'queued')",
+      [config.repo, reply]
+    );
+  const { preview, replies } = await s.preview(config.repo, 1, "a");
+  expect(replies).toHaveLength(30);
+  await s.start(config.repo, 1, "a", initial, preview);
+  await worker.settle();
+  expect(s.jobs(config.repo, 1)[0].status).toBe("done");
+  expect(s.selection(config.repo, 1).replies.map((r) => r.reply)).toEqual([
+    80, 81,
+  ]);
 });
 
 test("draft replies stay out of both the shared queue and worker context", async () => {

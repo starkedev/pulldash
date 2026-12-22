@@ -84,6 +84,11 @@ export function remaining(group: Group, jobs: Job[]): Group {
       : empty;
 }
 
+// One group holds 30 replies. Any more wait in the queue for the next one.
+export function nextBatch(group: Group): Group {
+  return { ...group, replies: group.replies.slice(0, 30) };
+}
+
 export function withCachedPatches(previous: Job[], summary: Job[]) {
   const patches = new Map(previous.map((j) => [j.id, j.patch]));
   return summary.map((j) => ({ ...j, patch: patches.get(j.id) }));
@@ -216,7 +221,8 @@ export function ResumeGroup({
   // A pushed fix makes the mounted diff stale. The reviewer can still check the
   // saved patch because the server verifies its tip again before resuming.
   // A tip alone is not proof of a push, so read the paused step instead.
-  const reviewing = job.stage.endsWith(" review");
+  // Older rows say "Claude reviewing changes".
+  const reviewing = job.stage.includes(" review");
   return (
     <button
       className={button}
@@ -468,7 +474,9 @@ function AgentSession({
         "preflight?" +
           query +
           "&roots=" +
-          pending.replies.map((r) => r.root).join(","),
+          nextBatch(pending)
+            .replies.map((r) => r.root)
+            .join(","),
         key
       );
       if (current.current !== pending) return;
@@ -703,9 +711,9 @@ function AgentSession({
                     <button
                       disabled={locked || !group.baseline}
                       className={button + " bg-primary text-primary-foreground"}
-                      onClick={() => submit(group)}
+                      onClick={() => submit(nextBatch(group))}
                     >
-                      Confirm and send {group.replies.length} to T3
+                      Confirm and send {nextBatch(group).replies.length} to T3
                     </button>
                   </>
                 )}
