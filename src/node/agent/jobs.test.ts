@@ -75,6 +75,9 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     ignoreBaseline: false,
     hold: undefined as { reached(): void; until: Promise<void> } | undefined,
     reviews: [] as unknown[],
+    replies: [2, 4, 6, 8],
+    body: "please fix",
+    preparing: undefined as (() => void) | undefined,
   };
   const baselines: string[] = [];
   const delivered = new Set([initial]);
@@ -99,6 +102,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
       selected.push([_repo, profile]);
       prepared.push(context);
       baselines.push(baseline);
+      state.preparing?.();
       if (state.checksFail) throw new CheckFailed(_repo);
       if (state.preparationFails) throw Error("preparation failed");
       if (state.paused === "Codex") throw new ProviderPaused("Codex");
@@ -193,7 +197,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     }
     if (path.endsWith("/reviews"))
       return Response.json([
-        { id: 88, body: "**Claude · Review** of abcd" },
+        { id: 88, state: "COMMENTED", body: "**Claude · Review** of abcd" },
         { id: 89, state: "PENDING" },
         ...state.reviews,
       ]);
@@ -208,7 +212,8 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
           id: 99,
           user: { login: "owner" },
           pull_request_review_id: 89,
-          body: "draft",
+          in_reply_to_id: 1,
+          body: "unsent draft",
         },
         ...[1, 3].map((id) => ({
           id,
@@ -219,10 +224,10 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
           pull_request_review_id: 88,
           diff_hunk: "context",
         })),
-        ...[2, 4, 6, 8].map((id) => ({
+        ...state.replies.map((id) => ({
           id,
           user: { login: state.login },
-          body: "please fix",
+          body: state.body,
           in_reply_to_id: id === 4 ? 3 : 1,
         })),
         ...posted,
@@ -1166,4 +1171,225 @@ test("a remade or released fix drops the recording of the earlier attempt", asyn
     await sendAll("newer");
     expect(await shown(1)).toEqual([undefined, undefined]);
   }
+});
+
+// Queue both replies of the usual group and submit them as the CLI does.
+async function cliGroup() {
+  const f = fixture();
+  const s = f.worker.service;
+  const { repo } = config;
+  for (const { reply } of group.replies)
+    await s.change(repo, 1, reply, false, initial);
+  const start = async () => {
+    const { head, preview } = await s.preview(repo, 1, "a");
+    const id = await s.start(repo, 1, "a", head, preview);
+    await f.worker.settle();
+    return id;
+  };
+  return {
+    ...f,
+    s,
+    repo,
+    submitGroup: start,
+    queued: () => s.selection(repo, 1).replies,
+    job: () => s.jobs(repo, 1)[0],
+  };
+}
+
+test("CLI previews reject edits, and older jobs survive the status limit", async () => {
+  const { worker, state, db } = fixture();
+  const s = worker.service,
+    repo = config.repo;
+  await s.change(repo, 1, 2, false, initial);
+  const first = await s.preview(repo, 1, "a");
+  expect(first.replies).toMatchObject([
+    { root: 1, reply: 2, body: "please fix" },
+  ]);
+  await expect(s.change(repo, 1, 4, false, next)).rejects.toThrow(
+    "Head changed"
+  );
+  await s.change(repo, 1, 4, false, initial);
+  await s.change(repo, 1, 4, true, initial);
+  expect(s.states(repo, 1).get(4)).toBe("removed");
+  await expect(s.start(repo, 1, "a", initial, first.preview)).rejects.toThrow(
+    "Preview changed"
+  );
+  const current = await s.preview(repo, 1, "a");
+  state.body = "edited";
+  await expect(s.start(repo, 1, "a", initial, current.preview)).rejects.toThrow(
+    "Preview changed"
+  );
+  state.body = "please fix";
+  await expect(s.start(repo, 1, "b", initial, current.preview)).rejects.toThrow(
+    "Preview changed"
+  );
+  const id = await s.start(repo, 1, "a", initial, current.preview);
+  expect(s.selection(repo, 1).replies).toEqual([]);
+  expect(s.states(repo, 1).get(2)).toBe("submitted");
+  await worker.settle();
+  expect(state.pushes).toBe(1);
+  await expect(s.change(repo, 1, 2, false, fix)).rejects.toThrow(
+    "Already submitted"
+  );
+  for (let i = 0; i < 21; i++)
+    db.run("INSERT INTO jobs VALUES(?,?,1,'done',?)", [
+      String(i),
+      repo,
+      JSON.stringify({ job: { id: String(i), replies: [] } }),
+    ]);
+  expect(s.jobs(repo, 1).at(-1)).toMatchObject({
+    id,
+    status: "done",
+    confirmedPush: fix,
+    startedAt: expect.any(String),
+    acceptedAt: expect.any(String),
+    completedAt: expect.any(String),
+    fixProvider: "Codex",
+    reviewProvider: "Claude",
+  });
+  expect(JSON.stringify(s.jobs(repo, 1))).not.toContain("builder");
+});
+
+test("the CLI queue and Send to T3 never submit the same comment twice", async () => {
+  const { s, repo, state, sendAll, inbox, queued, submitGroup } =
+    await cliGroup();
+  const stale = await s.preview(repo, 1, "a");
+  state.preparationFails = true;
+  await sendAll();
+  // The failed send gave everything back, to the browser and the queue.
+  expect(queued()).toEqual(group.replies);
+  expect((await inbox()).ids).toEqual([-2, 2, 4, 6, 8]);
+  state.preparationFails = false;
+  state.pushFails = "rejected";
+  await sendAll();
+  expect(queued()).toEqual([]);
+  expect(s.states(repo, 1).get(2)).toBe("submitted");
+  await expect(s.start(repo, 1, "a", initial, stale.preview)).rejects.toThrow();
+  await expect(s.change(repo, 1, 2, false, initial)).rejects.toThrow(
+    "Already submitted"
+  );
+  await expect(submitGroup()).rejects.toThrow("Select 1–30 threads");
+});
+
+test("a CLI group that never pushed returns its replies to the queue", async () => {
+  for (const stop of ["failure", "restart"]) {
+    const { state, submitGroup, queued, job, inbox, db, start } =
+      await cliGroup();
+    if (stop === "failure") state.checksFail = true;
+    else state.paused = "Codex";
+    await submitGroup();
+    if (stop === "restart") {
+      expect(queued()).toEqual([]);
+      db.run(
+        "UPDATE jobs SET state='running',data=json_set(data,'$.job.status','running')"
+      );
+      await start().settle();
+    }
+    expect(job()).toMatchObject({ status: "failed", retryable: false });
+    expect(queued()).toEqual(group.replies);
+    expect((await inbox()).ids).toContain(2);
+    Object.assign(state, { checksFail: false, paused: "" });
+    await submitGroup();
+    expect(job()).toMatchObject({ status: "done", confirmedPush: fix });
+    expect(queued()).toEqual([]);
+  }
+});
+
+test("a job shows when it started while its fix is still being prepared", async () => {
+  const { state, submitGroup, job } = await cliGroup();
+  let during: string | undefined;
+  state.preparing = () => (during = job().startedAt);
+  await submitGroup();
+  expect(during).toBeString();
+  expect(job().startedAt).toBe(during);
+});
+
+test("the CLI retries a rejected push and resumes a pause without giving up its replies", async () => {
+  const { s, repo, state, submitGroup, queued, job, worker, prepared, posted } =
+    await cliGroup();
+  state.pushFails = "rejected";
+  const id = await submitGroup();
+  expect(job()).toMatchObject({ status: "failed", retryable: true });
+  expect(job().confirmedPush).toBeUndefined();
+  expect(queued()).toEqual([]);
+  state.pushFails = "";
+  state.paused = "Claude";
+  await expect(s.restart(repo, 1, id, next)).rejects.toThrow("Head changed");
+  await s.restart(repo, 1, id, initial);
+  await worker.settle();
+  const { status, pauseId, confirmedPush } = job();
+  expect({ status, confirmedPush }).toEqual({
+    status: "paused",
+    confirmedPush: fix,
+  });
+  state.paused = "";
+  await expect(s.restart(repo, 1, id, fix)).rejects.toThrow("Cannot restart");
+  await expect(s.restart(repo, 1, id, fix, "other")).rejects.toThrow(
+    "Cannot restart"
+  );
+  await s.restart(repo, 1, id, fix, pauseId);
+  await worker.settle();
+  expect(job()).toMatchObject({ id, status: "done" });
+  expect(prepared).toHaveLength(2);
+  expect(posted).toHaveLength(4);
+});
+
+test("a newer send returns an unlanded CLI group's replies to the queue", async () => {
+  for (const pushFails of ["rejected", "unanswered"] as const) {
+    const { state, submitGroup, queued, sendAll } = await cliGroup();
+    state.pushFails = pushFails;
+    await submitGroup();
+    state.pushFails = "";
+    state.tip = next;
+    state.commits = [initial, fix, next];
+    await sendAll("carry on");
+    expect(queued()).toEqual(pushFails === "rejected" ? group.replies : []);
+  }
+});
+
+test("a CLI queue past the group limit sends the first 30 and keeps the rest", async () => {
+  const { worker, state, db } = fixture();
+  const s = worker.service;
+  state.replies = Array.from({ length: 32 }, (_, i) => 50 + i);
+  for (const reply of state.replies)
+    db.run(
+      "INSERT INTO pull_queue(author,repo,pr,reply,root,state) VALUES('owner',?,1,?,1,'queued')",
+      [config.repo, reply]
+    );
+  state.noEdits = true;
+  const { preview, replies } = await s.preview(config.repo, 1, "a");
+  expect(replies).toHaveLength(30);
+  await s.start(config.repo, 1, "a", initial, preview);
+  await worker.settle();
+  expect(s.jobs(config.repo, 1)[0].status).toBe("done");
+  expect(s.selection(config.repo, 1).replies.map((r) => r.reply)).toEqual([
+    80, 81,
+  ]);
+});
+
+test("draft replies stay out of the CLI queue and the worker's context", async () => {
+  const { s, repo, submitGroup, prepared } = await cliGroup();
+  await expect(s.change(repo, 1, 99, false, initial)).rejects.toThrow(
+    "published reply"
+  );
+  await submitGroup();
+  expect(prepared[0]).toContain("please fix");
+  expect(prepared[0]).not.toContain("unsent draft");
+});
+
+test("Send to T3 leaves out comments a CLI agent posted, unless they are queued", async () => {
+  const { worker, state, posted, inbox } = fixture();
+  const body = "**Pull agent**\n\nCheck the empty case.";
+  const user = { login: config.author };
+  posted.push({ id: 50, in_reply_to_id: 1, body, user });
+  state.reviews.push({ id: 90, user, state: "COMMENTED", body });
+  expect((await inbox()).ids).toEqual([-2, 2, 4, 6, 8]);
+  const { replies } = await worker.service.change(
+    config.repo,
+    1,
+    50,
+    false,
+    initial
+  );
+  expect(replies).toEqual([{ root: 1, reply: 50 }]);
 });

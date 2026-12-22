@@ -3,6 +3,9 @@
   "version": "0.0.6",
   "description": "Self-hosted GitHub pull request review with optional T3 fixes.",
   "type": "module",
+  "bin": {
+    "pull": "./src/cli/pull.ts"
+  },
   "scripts": {
     "dev": "concurrently \"bun run build:browser --watch\" \"bun run dev:node\"",
     "dev:node": "bun run src/node/main.ts",
