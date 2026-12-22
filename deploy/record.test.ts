@@ -113,7 +113,7 @@ test("a Stayble recording starts from the staging seed, and not without it", asy
       await write(path, "");
     await write(
       "stayble/seed-commands.tsv",
-      "tenant\tcreate\tkowhai\tKōwhai Kennels & * Cattery\ntenant\tseed-data\tkowhai\n"
+      "tenant\tcreate\tkowhai\tKōwhai Kennels & Cattery\t*\ntenant\tseed-data\tkowhai\n"
     );
     // Stand-ins for the server and Node log how they were called.
     await write(
@@ -126,7 +126,7 @@ test "$2" != "$FAIL"`
     await write(
       "bin/node",
       `#!/bin/sh
-printf 'record|%s|' "$(cat)" >>'${log}'
+printf 'record|%s|' "$TZ" "$(cat)" >>'${log}'
 echo >>'${log}'`
     );
     await write(
@@ -153,7 +153,7 @@ echo >>'${log}'`
     };
     const data = "/tmp/stayble|";
     const seeded = [
-      data + "tenant|create|kowhai|Kōwhai Kennels & * Cattery|",
+      data + "tenant|create|kowhai|Kōwhai Kennels & Cattery|*|",
       data + "tenant|seed-data|kowhai|",
     ];
     const good = await run("");
@@ -163,7 +163,7 @@ echo >>'${log}'`
     expect(good.calls.slice(2).sort()).toEqual([
       "",
       data + "serve|--test-sign-in|",
-      "record|steps|",
+      "record|Pacific/Auckland|record|steps|",
     ]);
     const bad = await run("seed-data");
     expect(bad.exitCode).not.toBe(0);

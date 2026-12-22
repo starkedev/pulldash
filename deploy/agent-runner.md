@@ -55,7 +55,7 @@ Run `sh deploy/build-stayble-recorder.sh <checkout> <image-id>` on the worker ho
 
 Use the resulting full image ID for Stayble in the private repository map. Leave the check command unchanged and set `record` to `sh /opt/recorder/stayble-record.sh`. The launcher serves the proposed web source. The server, generated client and seed commands come from the image. Rebuild it for API, backend, seed or dependency changes.
 
-Each recording starts from the demo businesses that Stayble's staging resets to each morning, seeded afresh so dates are current. The build takes the commands from the checkout's `dev/seed.ts`. A recording contains no production data and nothing people entered on staging, and its changes are discarded afterwards. The seed includes the names and email addresses of the team members listed in that file, so team pages show them.
+Each recording starts from the demo businesses that Stayble's staging resets to each morning, seeded afresh so dates are current. The build takes the commands from the checkout's `dev/seed.ts`. A recording contains no production data and nothing people entered on staging, and its changes are discarded afterwards. The seed includes the names and email addresses of the team members listed in that file, so team pages and some records show them.
 
 Paths open Kōwhai Kennels & Cattery, signed in as its sample owner. The login site, `http://login.localhost:4173/`, opens signed out.
 

@@ -7,6 +7,8 @@ cp -a "$stayble/node_modules" .
 cp -a "$stayble/web/node_modules" web/
 cp "$stayble"/api/*.ts web/src/lib/api/
 export STAYBLE_DATA_DIR=/tmp/stayble
+# Some dates show in the browser's own time zone, and the container's is UTC.
+export TZ=Pacific/Auckland
 # Seed each recording afresh, as staging's morning reset does, so dates are current.
 tab=$(printf '\t')
 while IFS= read -r line; do

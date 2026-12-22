@@ -1136,3 +1136,28 @@ test("submitted review summaries are sent once without colliding with other comm
   expect([...new Set(posted.map((p) => p.in_reply_to_id))]).toEqual([1, 3]);
   expect((await inbox()).ids).toEqual([]);
 });
+
+test("a remade or released fix drops the recording of the earlier attempt", async () => {
+  const { state, sendAll, resume, worker } = fixture();
+  const latest = async (index = 0) => {
+    const response = await worker.app.request("/status" + query, { headers });
+    const { recorded, recordingError } = (await response.json()).jobs[index];
+    return [recorded, recordingError];
+  };
+  const video = new TextEncoder().encode("video");
+  state.pushFails = "rejected";
+  state.recording = { video };
+  await sendAll();
+  expect(await latest()).toEqual([true, undefined]);
+  state.recording = { error: "No app" };
+  await resume();
+  expect(await latest()).toEqual([undefined, "No app"]);
+  state.recording = { video };
+  await resume();
+  expect(await latest()).toEqual([true, undefined]);
+
+  // A newer group releases it, whichever way its recording went.
+  state.recording = undefined;
+  await sendAll("newer");
+  expect(await latest(1)).toEqual([undefined, undefined]);
+});

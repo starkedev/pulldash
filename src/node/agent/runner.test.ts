@@ -187,6 +187,15 @@ test.if(!!process.env.PULLDASH_STAYBLE_IMAGE)(
         ["checkout-index", "--all", "--prefix=" + source + "/"],
         { cwd: checkout }
       );
+      const checkIn = new Date(Date.now() - 3 * 86400000).toLocaleDateString(
+        "en-NZ",
+        {
+          timeZone: "Pacific/Auckland",
+          day: "numeric",
+          month: "short",
+          year: "numeric",
+        }
+      );
       const record = async (name: string, steps: string[][]) => {
         const result = await recordApp(
           source,
@@ -216,6 +225,8 @@ test.if(!!process.env.PULLDASH_STAYBLE_IMAGE)(
           ["open", "/customers"],
           ["waitFor", "text=Hemi Walker"],
           ["click", "text=Hemi Walker"],
+          // Checked in three mornings ago. A browser in UTC shows the day before.
+          ["waitFor", "text=" + checkIn],
           ["click", "text=Trial or meet-and-greet first"],
           ["waitFor", "text=Needs a trial or meet-and-greet"],
           // The change was saved, so it is still there on a fresh page.
