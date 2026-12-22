@@ -1,0 +1,150 @@
+import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { prepareChange, replaceOnce, runTests } from "./runner";
+
+test("exact source edits reject ambiguous or stale text", () => {
+  expect(replaceOnce("a$b", "$", "$&")).toBe("a$&b");
+  expect(replaceOnce("", "", "created")).toBe("created");
+  for (const pattern of ["", "aa", "missing"])
+    expect(() => replaceOnce("aaa", pattern, "x")).toThrow();
+});
+
+test("untrusted refs and mutable images fail before execution", async () => {
+  const adapters = {
+    remote: "",
+    propose: async () => {
+      throw new Error("unexpected");
+    },
+    test: async () => {},
+  };
+  await expect(
+    prepareChange(adapters, "--foo", "a".repeat(40), "b".repeat(40), "")
+  ).rejects.toThrow("Invalid change target");
+  await expect(runTests("/", "ubuntu:latest", "true")).rejects.toThrow(
+    "pinned"
+  );
+});
+
+test.if(!!process.env.PULLDASH_CANARY_IMAGE)(
+  "Podman isolates tracked files, network, environment and hooks",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "runner-canary-"));
+    const source = join(dir, "source");
+    const image = process.env.PULLDASH_CANARY_IMAGE!;
+    process.env.PULLDASH_CANARY_VALUE = "private";
+    try {
+      await mkdir(source);
+      await writeFile(join(dir, "private"), "private");
+      await writeFile(join(source, "tracked"), "ok");
+      await writeFile(join(source, ".bashrc"), "touch /tmp/hook");
+      await runTests(
+        source,
+        image,
+        `test "$(cat tracked)" = ok
+ test ! -e ${dir}/private
+ test -z "$PULLDASH_CANARY_VALUE"
+ test ! -e /tmp/hook
+ test ! -e .git
+ test "$(ls /sys/class/net)" = lo
+ echo changed > tracked`
+      );
+      expect(await readFile(join(source, "tracked"), "utf8")).toBe("ok");
+      await expect(runTests(source, image, "exit 41")).rejects.toThrow(
+        "podman run failed"
+      );
+    } finally {
+      delete process.env.PULLDASH_CANARY_VALUE;
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  30000
+);
+
+test("isolated git fixture proves incremental ranges, rejected stale pushes, no-op and failed tests", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "runner-fixture-"));
+  const git = (...args: string[]) =>
+    execFileSync("git", args, {
+      cwd: dir,
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: dir, GIT_CONFIG_NOSYSTEM: "1" },
+    });
+  const cleanups: (() => Promise<void>)[] = [];
+  try {
+    git("init", "--template=", "-b", "fix+one");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.invalid");
+    await writeFile(join(dir, "file.txt"), "one\n");
+    git("add", "file.txt");
+    git("commit", "-m", "initial");
+    git("switch", "-c", "other");
+    const head = () => git("rev-parse", "fix+one").trim();
+    const first = head();
+    async function run(
+      base: string,
+      before: string,
+      after: string,
+      fail = false
+    ) {
+      const result = await prepareChange(
+        {
+          remote: dir,
+          propose: async (input) => {
+            const read = JSON.parse(input).contents["file.txt"];
+            return {
+              read: read ? [] : ["file.txt"],
+              summary: "review fix",
+              run: { threadId: "fixture", runId: "turn", provider: "Codex" },
+              edits: read && after ? [{ path: "file.txt", before, after }] : [],
+            };
+          },
+          test: async (source) => {
+            expect(await readFile(join(source, "file.txt"), "utf8")).toBe(
+              after + "\n"
+            );
+            if (fail) throw new Error("Tests failed");
+          },
+        },
+        "fix+one",
+        head(),
+        base,
+        "thread"
+      );
+      cleanups.push(result.dispose);
+      return result;
+    }
+    const a = await run(first, "one", "two");
+    await a.push();
+    expect(head()).toBe(a.tip);
+    expect(a.patch).toBe(git("diff", first, a.tip));
+    await expect(run(a.tip, "two", "broken", true)).rejects.toThrow(
+      "Tests failed"
+    );
+    const noop = await run(a.tip, "", "");
+    expect(noop.patch).toBe("");
+    const b = await run(a.tip, "two", "three");
+    const stale = await run(a.tip, "two", "four");
+    await b.push();
+    expect(b.patch).toBe(git("diff", a.tip, b.tip));
+    expect(b.patch).not.toContain("-one");
+    await expect(stale.push()).rejects.toThrow("git push failed");
+    expect(head()).toBe(b.tip);
+
+    // A rebase leaves the reviewed commit out of the fetch: use the head.
+    const tree = git("rev-parse", first + "^{tree}").trim();
+    const rebased = git("commit-tree", tree, "-m", "rebased").trim();
+    git("update-ref", "refs/heads/fix+one", rebased);
+    const c = await run(b.tip, "one", "five");
+    await c.push();
+    expect(c.baseline).toBe(rebased);
+    expect(c.patch).toBe(git("diff", rebased, c.tip));
+    expect((await run(rebased, "five", "six")).baseline).toBe(rebased);
+    // Any other git failure still stops the run.
+    await expect(run(tree, "five", "six")).rejects.toThrow("merge-base failed");
+  } finally {
+    await Promise.all(cleanups.map((cleanup) => cleanup()));
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30000);

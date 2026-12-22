@@ -1,3 +1,4 @@
+import { AgentReview, AgentBar, AgentBadge } from "./agent-review";
 import React, {
   memo,
   useCallback,
@@ -292,7 +293,9 @@ export function PRReviewContent({
       repo={repo}
       viewerPermission={viewerPermission}
     >
-      <PRReviewLayout />
+      <AgentReview>
+        <PRReviewLayout />
+      </AgentReview>
     </PRReviewProvider>
   );
 }
@@ -439,6 +442,7 @@ function PRReviewLayout() {
         />
         <DiffPanel />
       </div>
+      <AgentBar />
 
       <CommandPalette
         open={commandPaletteOpen}
@@ -2512,17 +2516,21 @@ const CommentThread = memo(function CommentThread({
   const isResolved = firstComment?.is_resolved ?? false;
   const threadId = firstComment?.pull_request_review_thread_id;
 
+  const [replyError, setReplyError] = useState(false);
   const handleSubmitReply = useCallback(async () => {
-    if (!replyText.trim() || !replyingTo) return;
-
+    if (submitting || !replyText.trim() || !replyingTo || !firstComment) return;
     setSubmitting(true);
+    setReplyError(false);
     try {
-      await replyToComment(replyingTo, replyText.trim());
+      await replyToComment(firstComment.id, replyText.trim());
+
       setReplyText("");
+    } catch {
+      setReplyError(true);
     } finally {
       setSubmitting(false);
     }
-  }, [replyText, replyingTo, replyToComment]);
+  }, [submitting, replyText, replyingTo, replyToComment, firstComment]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -2678,15 +2686,20 @@ const CommentThread = memo(function CommentThread({
                 minHeight="60px"
                 autoFocus
               />
-              <div className="flex justify-end gap-2 mt-3">
+              <div className="flex flex-wrap justify-end gap-2 mt-3">
                 <button
                   onClick={handleCancel}
                   className="px-3 py-1.5 text-sm rounded-md hover:bg-muted transition-colors"
                 >
                   Cancel
                 </button>
+                {replyError && (
+                  <span role="alert">
+                    Could not confirm reply. Check GitHub before retrying.
+                  </span>
+                )}
                 <button
-                  onClick={handleSubmitReply}
+                  onClick={() => handleSubmitReply()}
                   disabled={!replyText.trim() || submitting}
                   className="flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-md bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50"
                 >
@@ -2877,6 +2890,7 @@ const CommentItem = memo(function CommentItem({
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 text-sm">
             <span className="font-medium">{comment.user.login}</span>
+            <AgentBadge id={comment.id} />
             <span className="text-muted-foreground text-xs">{timeAgo}</span>
           </div>
 
