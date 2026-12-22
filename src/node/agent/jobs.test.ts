@@ -1138,26 +1138,32 @@ test("submitted review summaries are sent once without colliding with other comm
 });
 
 test("a remade or released fix drops the recording of the earlier attempt", async () => {
-  const { state, sendAll, resume, worker } = fixture();
-  const latest = async (index = 0) => {
-    const response = await worker.app.request("/status" + query, { headers });
-    const { recorded, recordingError } = (await response.json()).jobs[index];
-    return [recorded, recordingError];
-  };
   const video = new TextEncoder().encode("video");
-  state.pushFails = "rejected";
-  state.recording = { video };
-  await sendAll();
-  expect(await latest()).toEqual([true, undefined]);
-  state.recording = { error: "No app" };
-  await resume();
-  expect(await latest()).toEqual([undefined, "No app"]);
-  state.recording = { video };
-  await resume();
-  expect(await latest()).toEqual([true, undefined]);
-
-  // A newer group releases it, whichever way its recording went.
-  state.recording = undefined;
-  await sendAll("newer");
-  expect(await latest(1)).toEqual([undefined, undefined]);
+  const played = { recording: { video }, shown: [true, undefined] };
+  const failed = {
+    recording: { error: "No app" },
+    shown: [undefined, "No app"],
+  };
+  for (const [first, second] of [
+    [played, failed],
+    [failed, played],
+  ]) {
+    const { state, sendAll, resume, worker } = fixture();
+    const shown = async (index = 0) => {
+      const response = await worker.app.request("/status" + query, { headers });
+      const { recorded, recordingError } = (await response.json()).jobs[index];
+      return [recorded, recordingError];
+    };
+    state.pushFails = "rejected";
+    state.recording = first.recording;
+    await sendAll();
+    expect(await shown()).toEqual(first.shown);
+    state.recording = second.recording;
+    await resume();
+    expect(await shown()).toEqual(second.shown);
+    // A newer group releases it, whichever way its recording went.
+    state.recording = undefined;
+    await sendAll("newer");
+    expect(await shown(1)).toEqual([undefined, undefined]);
+  }
 });
