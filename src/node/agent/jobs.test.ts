@@ -48,6 +48,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     tip: fix,
     login: "owner",
     lost: false,
+    replyError: 0,
     branch: "feature/test",
     archived: false,
     defaultBranch: "main" as string | undefined,
@@ -233,6 +234,8 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
         ...posted,
       ]);
     if (init.method === "POST" && path.endsWith("/replies")) {
+      if (state.replyError)
+        return Response.json({}, { status: state.replyError });
       const reply = {
         id: 100 + posted.length,
         in_reply_to_id: Number(path.split("/").at(-2)),
@@ -351,9 +354,6 @@ test("only authenticated same-origin submissions with verified threads and head 
   expect(await (await worker.app.request("/enabled")).json()).toEqual({
     enabled: false,
   });
-  expect(await (await worker.app.request("/enabled" + query)).json()).toEqual({
-    enabled: true,
-  });
   const stale = await submit({ ...group, head: fix });
   expect(stale.status).toBe(409);
   expect((await stale.json()).error).toContain("Head or baseline changed");
@@ -366,6 +366,30 @@ test("only authenticated same-origin submissions with verified threads and head 
   state.login = "spoof";
   expect((await submit()).status).toBe(409);
   expect(prepared).toEqual([]);
+});
+test("availability requires the same origin and Access account as status", async () => {
+  const { worker } = fixture();
+  const browser = {
+    Referer: config.origin + "/project/1",
+    "Cf-Access-Jwt-Assertion": "fixture",
+  };
+  const cases: [HeadersInit, boolean][] = [
+    [{}, false],
+    [{ Referer: "https://private.example.org/project/1" }, false],
+    [{ ...browser, Origin: "https://other.invalid" }, false],
+    [{ ...browser, "Cf-Access-Jwt-Assertion": "wrong" }, false],
+    [{ Referer: browser.Referer }, false],
+    [browser, true],
+  ];
+  for (const [requestHeaders, allowed] of cases) {
+    const get = (path: string) =>
+      worker.app.request(path + query, { headers: requestHeaders });
+    const enabled = await get("/enabled");
+    expect(enabled.status).toBe(200);
+    expect(enabled.headers.get("Cache-Control")).toBe("no-store");
+    expect(await enabled.json()).toEqual({ enabled: allowed });
+    expect((await get("/status")).status).toBe(allowed ? 200 : 403);
+  }
 });
 test("group and replay run once, then review only new changes, skipping a no-op", async () => {
   const { worker, submit, status, state, posted, prepared, reviewed } =
@@ -400,7 +424,13 @@ test("group and replay run once, then review only new changes, skipping a no-op"
   const { patch, ...summary } = await status();
   expect(patch).toBe(fix + ".." + next);
   expect(await status(true)).toEqual(summary);
-  expect((await status()).patch).toBe(patch);
+  const history = await (
+    await worker.app.request("/status" + query, { headers })
+  ).json();
+  expect(history.jobs).toHaveLength(2);
+  expect(history.jobs[0].patch).toBe(patch);
+  expect(history.jobs[1].comments).toHaveLength(4);
+  expect(history.jobs[1]).not.toHaveProperty("patch");
   expect(
     (
       await submit({
@@ -416,6 +446,28 @@ test("group and replay run once, then review only new changes, skipping a no-op"
   expect((await status()).comments).toEqual([
     { id: 106, provider: "Codex", role: "fix" },
   ]);
+});
+test("resuming a rejected reply retries publication without repeating the fix", async () => {
+  const { state, sendAll, resume, posted, prepared, reviewed } = fixture();
+  state.replyError = 403;
+  expect(await sendAll()).toMatchObject({ status: "failed", retryable: true });
+  expect(posted).toHaveLength(0);
+  state.replyError = 0;
+  expect((await resume()).status).toBe("done");
+  expect(prepared).toHaveLength(1);
+  expect(state.pushes).toBe(1);
+  expect(reviewed).toHaveLength(1);
+  expect(posted.map((c) => c.in_reply_to_id)).toEqual([1, 3, 1, 3]);
+});
+test("a timeout or server error still requires reconciliation before publishing", async () => {
+  for (const status of [408, 503]) {
+    const { state, sendAll, resume, posted } = fixture();
+    state.replyError = status;
+    expect((await sendAll()).status).toBe("failed");
+    state.replyError = 0;
+    expect((await resume()).error).toContain("Uncertain reply");
+    expect(posted).toHaveLength(0);
+  }
 });
 test("lost publication is reconciled after restart without another fix or duplicate", async () => {
   const { worker, submit, status, state, posted, prepared, start, db } =

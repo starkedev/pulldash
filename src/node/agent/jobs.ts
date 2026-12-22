@@ -8,7 +8,7 @@ import { type Recording, type TestProfile, CheckFailed } from "./runner";
 import { Database } from "bun:sqlite";
 import { createHmac, randomBytes } from "node:crypto";
 import { accessVerifier } from "./access";
-import { Hono } from "hono";
+import { Hono, type HonoRequest } from "hono";
 import { bodyLimit } from "hono/body-limit";
 
 type Config = {
@@ -94,6 +94,7 @@ type Comment = {
   diff_hunk: string;
 };
 class Problem extends Error {}
+class GitHubRejected extends Problem {}
 class Ineligible extends Problem {}
 class Lost extends Problem {}
 function check(value: unknown, message: string): asserts value {
@@ -133,6 +134,14 @@ function rootsOf(replies: Reply[]) {
 }
 
 async function readJSON(response: Response) {
+  if (
+    response.status >= 400 &&
+    response.status < 500 &&
+    response.status !== 408
+  )
+    throw new GitHubRejected(
+      "GitHub rejected the request. Check permissions and rate limits."
+    );
   check(
     response.ok && response.body,
     "GitHub request failed. Check permissions and rate limits."
@@ -445,10 +454,12 @@ function history(db: Database, repo: string) {
       !db.query("SELECT 1 FROM claims WHERE repo=? AND reply=?").get(repo, id),
     active: () => records("state='running'"),
     recent: (pr: number, summary = false, all = false) => {
-      // Keep patches and private thread context out of polling responses.
+      // Only the newest job has a patch viewer. Older jobs supply comment labels.
+      const job = "json_extract(data, '$.job')";
+      const compact = `json_remove(${job}, '$.patch')`;
       const projection = summary
-        ? "json_remove(json_extract(data, '$.job'), '$.patch')"
-        : "json_extract(data, '$.job')";
+        ? compact
+        : `CASE WHEN row_number() OVER (ORDER BY rowid DESC) = 1 THEN ${job} ELSE ${compact} END`;
       return db
         .query<{ job: string }, [string, number]>(
           `SELECT ${projection} AS job FROM jobs WHERE repo=? AND pr=? ORDER BY rowid DESC${all ? "" : " LIMIT 20"}`
@@ -600,7 +611,14 @@ export function createWorker(
         } else {
           record.pending = { root, body };
           checkpoint("Publishing " + provider + " " + role);
-          comment = await gh.reply(j.pr, root, body);
+          try {
+            comment = await gh.reply(j.pr, root, body);
+          } catch (error) {
+            // Only a definite refusal is safe to retry. A timeout or server
+            // failure may have happened after GitHub saved the reply.
+            if (error instanceof GitHubRejected) delete record.pending;
+            throw error;
+          }
         }
         check(
           positive(comment.id) &&
@@ -775,18 +793,26 @@ export function createWorker(
       ? c.json({ error: err.message }, 409)
       : c.json({ error: "Agent service unavailable." }, 503)
   );
-  app.get("/enabled", (c) =>
-    c.json({ enabled: repositories.has(c.req.query("repo") ?? "") })
-  );
+  async function authorized(req: HonoRequest) {
+    const origin =
+      req.header("Origin") ??
+      (req.method === "GET"
+        ? URL.parse(req.header("Referer") ?? "")?.origin
+        : null);
+    const token = req.header("Cf-Access-Jwt-Assertion");
+    return origin === config.origin && !!token && config.verify(token);
+  }
+  app.get("/enabled", async (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json({
+      enabled:
+        repositories.has(c.req.query("repo") ?? "") &&
+        (await authorized(c.req)),
+    });
+  });
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
-    const origin =
-      c.req.header("Origin") ??
-      (c.req.method === "GET"
-        ? URL.parse(c.req.header("Referer") ?? "")?.origin
-        : null);
-    const token = c.req.header("Cf-Access-Jwt-Assertion");
-    if (origin !== config.origin || !token || !(await config.verify(token)))
+    if (!(await authorized(c.req)))
       return c.json(
         { error: "Sign in with your Cloudflare Access account." },
         403

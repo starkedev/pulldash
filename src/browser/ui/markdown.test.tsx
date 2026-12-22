@@ -341,6 +341,27 @@ test("comment HTML keeps disclosure tables without active content on either rend
   }
 });
 
+test("GitHub wrappers preserve tables, math, highlights and themed pictures without active content", () => {
+  const html = [
+    '<markdown-accessiblity-table><table role="table"><tbody><tr><td>Passed</td></tr></tbody></table></markdown-accessiblity-table>',
+    '<p>Inline <math-renderer class="js-inline-math">$x^2$</math-renderer> <mark>marked</mark></p>',
+    '<themed-picture><picture><source media="(prefers-color-scheme: dark)" srcset="dark.png"><img src="light.png" alt="demo"></picture></themed-picture>',
+    '<custom-wrapper onclick="bad()"><b>safe</b><a href="javascript:bad()">link</a></custom-wrapper>',
+    "<script>bad()</script><style>bad()</style><svg><text>bad()</text></svg>",
+    "<iframe>bad()</iframe><object><b>bad()</b></object>",
+  ].join("");
+  const output = renderWithProviders(<Markdown html={html}>fallback</Markdown>);
+  expect(output).toContain("<td>Passed</td>");
+  expect(output).toContain("Inline $x^2$ <mark>marked</mark>");
+  expect(output).toContain("<picture><source");
+  expect(output).toMatch(/srcset="dark.png"/i);
+  expect(output).toContain('src="light.png"');
+  expect(output).toContain("<b>safe</b>");
+  expect(output).not.toMatch(
+    /bad\(|javascript:|onclick|custom-wrapper|math-renderer|themed-picture|markdown-accessiblity-table/
+  );
+});
+
 test("comment HTML keeps GitHub shortcode emoji", () => {
   const output = renderWithProviders(
     <Markdown html='<p>Ship it <g-emoji class="g-emoji" alias="rocket">🚀</g-emoji></p>'>
