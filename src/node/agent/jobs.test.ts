@@ -66,12 +66,17 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     checksFail: false,
     pushFails: "" as "" | "rejected" | "unanswered",
     commits: undefined as string[] | undefined,
-    count: undefined as number | undefined,
     commitOnTop: false,
+    // What GitHub answers about a commit that was never pushed.
+    unknownCommit: 404,
+    noEdits: false,
+    afterFix: {} as { head?: string; closed?: boolean },
+    ignoreBaseline: false,
     hold: undefined as { reached(): void; until: Promise<void> } | undefined,
     reviews: [] as unknown[],
   };
   const baselines: string[] = [];
+  const delivered = new Set([initial]);
   const prepared: string[] = [];
   const selected: unknown[] = [];
   const reviewed: string[] = [];
@@ -97,18 +102,25 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
       if (state.preparationFails) throw Error("preparation failed");
       if (state.paused === "Codex") throw new ProviderPaused("Codex");
       if (state.stale) state.head = next;
+      const tip = state.noEdits ? head : state.tip;
       return {
         run: state.fallback ? { ...fixRun, provider: "agy" as const } : fixRun,
         summary: "summary",
-        tip: state.tip,
-        patch: baseline === state.tip ? "" : baseline + ".." + state.tip,
+        tip,
+        patch: baseline === tip ? "" : baseline + ".." + tip,
+        baseline: state.ignoreBaseline ? head : baseline,
         async push() {
           state.pushes++;
           if (state.pushFails === "rejected") throw Error("push failed");
           expect(state.head).toBe(head);
           state.head = state.tip;
+          delivered.add(state.tip);
           if (state.commitOnTop) state.head = next;
           if (state.pushFails) throw Error("connection lost");
+        },
+        // Runs between the last check before a push and the one after it.
+        dispose() {
+          Object.assign(state, state.afterFix);
         },
       };
     },
@@ -162,9 +174,13 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
           },
         },
         base: { ref: state.baseBranch },
-        commits: state.count ?? commits.length,
+        commits: commits.length,
       });
     }
+    if (path.includes("/commits/"))
+      return delivered.has(path.split("/").at(-1)!)
+        ? Response.json({})
+        : Response.json({}, { status: state.unknownCommit });
     if (path.endsWith("/commits"))
       return Response.json(commits.map((sha) => ({ sha })));
     const { hold } = state;
@@ -769,20 +785,14 @@ test("a baseline lost to a rebase falls back to the current head", async () => {
   expect(again.status).toBe(202);
   await worker.settle();
 
+  // Only the runner has the full history, so its choice is the one recorded.
   const amended = "e".repeat(40);
   state.head = amended;
   state.tip = fix;
   state.commits = [amended];
-  expect((await sendAll()).status).toBe("done");
-  expect(baselines).toEqual([initial, rebased, amended]);
-
-  // GitHub caps the list, so a missing baseline there proves nothing.
-  state.head = next;
-  state.tip = "f".repeat(40);
-  state.commits = [initial];
-  state.count = 300;
-  await sendAll("large PR");
-  expect(baselines.at(-1)).toBe(fix);
+  state.ignoreBaseline = true;
+  expect(await sendAll()).toMatchObject({ status: "done", baseline: amended });
+  expect(baselines).toEqual([initial, rebased, next]);
 });
 
 test("an ineligible PR has an empty inbox instead of an error", async () => {
@@ -833,12 +843,15 @@ test("resuming after an unconfirmed push follows the remote head", async () => {
     state.pushFails = "rejected";
     await sendAll();
     state.head = next;
-    state.commits = [initial, next];
-    // An incomplete list cannot show that the fix is missing.
-    state.count = 300;
-    expect(await resume()).toMatchObject({ status: "failed", retryable: true });
-    expect((await inbox()).ids).toEqual([]);
-    state.count = undefined;
+    // Only a definite answer shows that the fix is missing.
+    for (state.unknownCommit of [500, 403]) {
+      expect(await resume()).toMatchObject({
+        status: "failed",
+        retryable: true,
+      });
+      expect((await inbox()).ids).toEqual([]);
+    }
+    state.unknownCommit = 422;
     const stopped = await resume();
     expect(stopped).toMatchObject({ status: "failed", retryable: false });
     expect(stopped.error).toContain("send the comments again");
@@ -892,6 +905,15 @@ test("a newer group releases comments from an older one that never finished its 
     expect(old.status).toBe(stop);
     expect((await inbox()).ids).toEqual([]);
     state.paused = state.pushFails = "";
+    if (stop === "failed") {
+      state.unknownCommit = 500;
+      state.noEdits = true;
+      await sendAll("GitHub cannot say yet");
+      expect((await inbox()).ids).toEqual([]);
+      state.noEdits = false;
+      state.unknownCommit = 404;
+    }
+    const before = prepared.length;
     await sendAll("newer");
     expect((await inbox()).ids).toEqual(claimed);
     await post("resume", {
@@ -901,12 +923,12 @@ test("a newer group releases comments from an older one that never finished its 
       pauseId: old.pauseId,
     });
     await worker.settle();
-    expect(prepared).toHaveLength(2);
+    expect(prepared).toHaveLength(before + 1);
     state.tip = next;
     await sendAll();
     expect((await status()).replies).toHaveLength(5);
     await worker.settle();
-    expect(prepared).toHaveLength(3);
+    expect(prepared).toHaveLength(before + 2);
     expect((await inbox()).ids).toEqual([]);
   }
   // A fix that reached the branch keeps its comments: they were handled.
@@ -944,6 +966,27 @@ test("a fix that landed keeps its comments when the branch moves on", async () =
       );
       await f.start().settle();
     },
+    async "answer lost, then rebased and resumed"(f) {
+      await landed(f);
+      f.state.head = "d".repeat(40);
+      f.state.commits = [f.state.head];
+      expect((await f.resume()).error).toStartWith("PR moved. Check");
+    },
+    async "answer lost, then rebased before a newer group"(f) {
+      await landed(f);
+      f.state.head = "d".repeat(40);
+      f.state.commits = [f.state.head];
+      f.state.tip = next;
+      await f.sendAll("newer");
+    },
+    async "answer lost, and GitHub serves the old PR"(f) {
+      f.state.oldHeadReads = 100;
+      f.state.commits = [initial];
+      await landed(f);
+      expect((await f.resume()).error).toContain("still updating");
+      await f.sendAll("newer");
+      f.state.oldHeadReads = 0;
+    },
     async "answer lost, then two newer groups and a rebase"(f) {
       await landed(f);
       f.state.tip = next;
@@ -972,6 +1015,38 @@ test("a fix that landed keeps its comments when the branch moves on", async () =
     await play(f);
     const fixes = f.prepared.filter((p) => p.includes("please fix"));
     expect([name, (await f.inbox()).ids, fixes.length]).toEqual([name, [], 1]);
+  }
+});
+
+test("an answer without edits gives its comments back if it was never posted", async () => {
+  const claimed = [-2, 2, 4, 6, 8];
+  // The branch moves before the answer is posted.
+  {
+    const { state, sendAll, inbox, posted } = fixture();
+    state.noEdits = true;
+    state.afterFix = { head: next };
+    expect(await sendAll()).toMatchObject({
+      status: "failed",
+      retryable: false,
+    });
+    expect(posted).toHaveLength(0);
+    expect((await inbox()).ids).toEqual(claimed);
+  }
+  // It stops for another reason, then a newer group ends its chance to resume.
+  for (const answered of [false, true]) {
+    const { state, sendAll, inbox } = fixture();
+    state.noEdits = true;
+    if (answered) state.lost = true;
+    else state.afterFix = { closed: true };
+    const stopped = await sendAll();
+    expect(stopped).toMatchObject({ status: "failed", retryable: true });
+    // Nothing was pushed, so nothing may say so.
+    if (!answered) expect(stopped.stage).toBe("Checking push");
+    state.closed = false;
+    state.afterFix = {};
+    expect((await inbox()).ids).toEqual([]);
+    await sendAll("newer");
+    expect((await inbox()).ids).toEqual(answered ? [] : claimed);
   }
 });
 

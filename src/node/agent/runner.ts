@@ -97,7 +97,12 @@ function command(
         encoding: "buffer",
       },
       (error, out) => {
-        if (error) return reject(new Error(`${cmd} ${args[0]} failed`));
+        if (error)
+          return reject(
+            Object.assign(new Error(`${cmd} ${args[0]} failed`), {
+              code: error.code,
+            })
+          );
         try {
           resolve(
             new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(
@@ -284,6 +289,15 @@ export async function prepareChange(
         : env,
       stdin
     );
+  // Exit code 1 is git answering no. Any other failure stays an error.
+  const holds = (...args: string[]) =>
+    git(args).then(
+      () => true,
+      (error) => {
+        if (error.code === 1) return false;
+        throw error;
+      }
+    );
   try {
     await git(["init", "--template="]);
     await git(["check-ref-format", ref]);
@@ -294,7 +308,12 @@ export async function prepareChange(
     );
     if ((await git(["rev-parse", "FETCH_HEAD"])).trim() !== head)
       throw new Error("Branch changed");
-    await git(["merge-base", "--is-ancestor", baseline, head]);
+    // A rebase drops the last reviewed commit, so start again from the head.
+    if (
+      !(await holds("cat-file", "-e", baseline)) ||
+      !(await holds("merge-base", "--is-ancestor", baseline, head))
+    )
+      baseline = head;
     await git(["read-tree", head]);
     const files = new Map<string, { mode: string; oid: string }>();
     const tracked = new Set<string>();
@@ -402,6 +421,7 @@ export async function prepareChange(
       run,
       summary,
       patch,
+      baseline,
       dispose,
       push: async () => {
         if (tip === head) return;

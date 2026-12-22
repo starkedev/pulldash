@@ -77,7 +77,13 @@ export function settleDraft(draft: Draft, jobs: Job[]): Draft {
       job.status === "failed"
         ? !job.retryable
         : job.status === "paused" && superseded && !job.tip;
-    if (!unused && job.status !== "done" && !superseded) continue;
+    // The worker still has to say whether an older group came to anything.
+    const undecided =
+      job.tip === job.head
+        ? !job.comments.length
+        : ["Preparing fix", "Checking push"].includes(job.stage);
+    if (!unused && job.status !== "done" && (!superseded || undecided))
+      continue;
     if (unused && (next.id || next.message)) continue;
     next = {
       ...next,

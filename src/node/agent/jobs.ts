@@ -27,6 +27,7 @@ type Runner = {
     tip: string;
     summary: string;
     patch: string;
+    baseline: string;
     push(): Promise<void>;
     dispose?(): Promise<void> | void;
   }>;
@@ -95,7 +96,7 @@ const preparing = "Preparing fix";
 const pushing = "Checking push";
 const pushed = "Confirming push";
 // The tip is saved before the push, and "pushed" only once the push succeeds. In
-// the earlier stages only the PR's commits can show whether the tip landed.
+// the earlier stages only GitHub can say whether the tip landed.
 function unconfirmed(job: Job) {
   return !!job.tip && (job.stage === preparing || job.stage === pushing);
 }
@@ -105,14 +106,9 @@ function forget(record: RecordData) {
   delete record.job.fixRun;
   delete record.summary;
 }
-type History = { commits: string[]; complete: boolean };
-// GitHub lists at most 250 commits, and the list can lag behind the head.
-function complete(info: { head: string; count: number }, commits: string[]) {
-  return (
-    commits.length === info.count &&
-    commits.every(sha) &&
-    commits.at(-1) === info.head
-  );
+// A group that needed no edits and has not posted its answer.
+function unanswered({ job, pending }: RecordData) {
+  return !!job.tip && job.tip === job.head && !job.comments.length && !pending;
 }
 // GitHub numbers issue comments, review comments and reviews independently, so
 // each kind claims its own range: negative, positive and below -(2 ** 52).
@@ -146,30 +142,26 @@ function github(
   config: Config & Target,
   send: (url: string, init: RequestInit) => Promise<Response>
 ) {
+  function call(path: string, body?: string) {
+    return send("https://api.github.com/repos/" + config.repo + path, {
+      method: body ? "POST" : "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        Authorization: "Bearer " + config.token,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "pulldash-worker",
+        "Content-Type": "application/json",
+      },
+      body: body ? JSON.stringify({ body }) : undefined,
+    });
+  }
   async function request<T>(
     path: string,
     body?: string,
     issues = false
   ): Promise<T> {
-    const response = await send(
-      "https://api.github.com/repos/" +
-        config.repo +
-        (issues ? "/issues/" : "/pulls/") +
-        path,
-      {
-        method: body ? "POST" : "GET",
-        redirect: "error",
-        signal: AbortSignal.timeout(15000),
-        headers: {
-          Authorization: "Bearer " + config.token,
-          Accept: "application/vnd.github+json",
-          "User-Agent": "pulldash-worker",
-          "Content-Type": "application/json",
-        },
-        body: body ? JSON.stringify({ body }) : undefined,
-      }
-    );
-    return readJSON(response);
+    return readJSON(await call((issues ? "/issues/" : "/pulls/") + path, body));
   }
   async function list<T>(
     pr: number,
@@ -227,16 +219,21 @@ function github(
       throw new Ineligible("Only open, trusted feature branches are eligible.");
     return { head: h.sha, branch: h.ref, count: data.commits };
   }
-  const commits = async (pr: number) =>
-    (await list<{ sha: string }>(pr, "commits")).map((c) => c.sha);
   async function inspect(pr: number, roots: number[]) {
     check(
       roots.length > 0 && roots.length <= 30 && roots.every(positive),
       "Select 1–30 threads."
     );
     const info = await pull(pr);
-    const shas = await commits(pr);
-    check(complete(info, shas), "Incomplete or changed commit history.");
+    const commits = (await list<{ sha: string }>(pr, "commits")).map(
+      (c) => c.sha
+    );
+    check(
+      commits.length === info.count &&
+        commits.every(sha) &&
+        commits.at(-1) === info.head,
+      "Incomplete or changed commit history."
+    );
     const comments = await list<Comment>(pr, "comments");
     const threads = roots.map((root) => {
       const first = comments.find((c) => c.id === root && !c.in_reply_to_id);
@@ -250,25 +247,24 @@ function github(
     const first = threads[0].first.original_commit_id;
     return {
       ...info,
-      commits: shas,
-      complete: true,
+      commits,
       threads,
-      suggested: originals.size === 1 && shas.includes(first) ? first : null,
+      suggested: originals.size === 1 && commits.includes(first) ? first : null,
     };
   }
   return {
     pull,
-    commits,
-    async reached(pr: number, tip: string) {
-      const info = await pull(pr);
-      if (info.head === tip) return true;
-      const shas = await commits(pr);
-      if (shas.includes(tip)) return true;
+    // A prepared commit reaches GitHub only through its push, and stays there
+    // after a rebase. Throws when GitHub gives no definite answer.
+    async landed(tip: string) {
+      const response = await call("/commits/" + tip);
+      await response.body?.cancel();
+      if (response.status === 404 || response.status === 422) return false;
       check(
-        complete(info, shas),
-        "Could not tell whether the fix reached the branch. Resume to check it again."
+        response.ok,
+        "Could not tell whether the fix reached GitHub. Resume to check it again."
       );
-      return false;
+      return true;
     },
     async inbox(pr: number) {
       const info = await pull(pr);
@@ -330,6 +326,8 @@ function github(
   };
 }
 
+// Whether each uncertain tip reached GitHub, or undefined if it could not say.
+type Landings = Map<string, boolean | undefined>;
 function history(db: Database, repo: string) {
   db.run(`CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, repo TEXT, pr INTEGER, state TEXT, data TEXT);
  CREATE UNIQUE INDEX IF NOT EXISTS active ON jobs(repo,pr) WHERE state='running';
@@ -363,34 +361,36 @@ function history(db: Database, repo: string) {
   function release(job: string) {
     db.run("DELETE FROM claims WHERE repo=? AND job=?", [repo, job]);
   }
-  // Only the newest group can resume, so an older one whose fix never reached the
-  // branch gives its comments back instead of holding them forever.
-  function supersede(pr: number, history: History) {
-    for (const older of records("pr=? AND state IN ('paused','failed')", pr)) {
+  const stopped = (pr: number) =>
+    records(
+      `pr=? AND (state='paused' OR state='failed' AND json_extract(data,'$.job.retryable')=1)
+       ORDER BY rowid DESC`,
+      pr
+    );
+  const uncertain = (record: RecordData) =>
+    unconfirmed(record.job) && !unanswered(record);
+  // Only the newest group can resume, so an older one that came to nothing gives
+  // its comments back instead of holding them forever.
+  function supersede(pr: number, landings: Landings) {
+    for (const older of stopped(pr)) {
       const { job } = older;
-      if (job.status === "paused") {
-        if (!job.tip) release(job.id);
-        continue;
-      }
-      if (!job.retryable || !unconfirmed(job)) continue;
-      if (history.commits.includes(job.tip!)) {
-        // Remember it: a later rebase can drop the commit.
-        job.stage = pushed;
-      } else if (history.complete) {
+      const landed = uncertain(older) ? landings.get(job.tip!) : true;
+      if (!job.tip || unanswered(older) || landed === false) {
         forget(older);
         job.retryable = false;
         release(job.id);
-      }
+      } else if (landed && unconfirmed(job)) job.stage = pushed;
+      else continue;
       save(older);
     }
   }
-  const insert = db.transaction((record: RecordData, history: History) => {
+  const insert = db.transaction((record: RecordData, landings: Landings) => {
     const j = record.job;
     check(
       !db.query("SELECT 1 FROM jobs WHERE id=?").get(j.id),
       "Duplicate request."
     );
-    supersede(j.pr, history);
+    supersede(j.pr, landings);
     save(record);
     for (const r of j.replies)
       db.run("INSERT INTO claims VALUES(?,?,?)", [repo, r.reply, j.id]);
@@ -402,6 +402,12 @@ function history(db: Database, repo: string) {
       if (reclaimable) release(record.job.id);
     }),
     insert,
+    // Each answer is recorded on insert, so only unknown ones are asked again.
+    uncertain: (pr: number) =>
+      stopped(pr)
+        .filter(uncertain)
+        .slice(0, 5)
+        .map(({ job }) => job.tip!),
     byId: (pr: number, id: string) => records("pr=? AND id=?", pr, id)[0],
     unsent: (id: number) =>
       !db.query("SELECT 1 FROM claims WHERE repo=? AND reply=?").get(repo, id),
@@ -418,15 +424,11 @@ function history(db: Database, repo: string) {
         .all(repo, pr)
         .map((row) => JSON.parse(row.job) as Job);
     },
-    // A rebase drops the last reviewed commit from the PR. An incomplete list
-    // cannot show that.
-    baseline: (pr: number, { commits, complete }: History) => {
-      const tip = records(
+    baseline: (pr: number) =>
+      records(
         "pr=? AND state='done' AND length(json_extract(data,'$.job.patch'))>0 ORDER BY rowid DESC LIMIT 1",
         pr
-      )[0]?.job.tip;
-      return tip && (commits.includes(tip) || !complete) ? tip : null;
-    },
+      )[0]?.job.tip ?? null,
     previous: (data: RequestData) => {
       const existing = records(
         "id=(SELECT job FROM claims WHERE repo=? AND reply=?)",
@@ -470,6 +472,25 @@ export function createWorker(
     check(selected, "Invalid repository.");
     return selected;
   }
+  // Asked before the insert, so no transaction waits for GitHub.
+  async function landings(repo: string, pr: number): Promise<Landings> {
+    const { gh, store } = repository(repo);
+    return new Map(
+      await Promise.all(
+        store
+          .uncertain(pr)
+          .map(
+            async (tip) =>
+              [tip, await gh.landed(tip).catch(() => undefined)] as const
+          )
+      )
+    );
+  }
+  // A rebase drops the last reviewed commit from the PR.
+  function reviewed(repo: string, pr: number, commits: string[]) {
+    const tip = repository(repo).store.baseline(pr);
+    return tip && commits.includes(tip) ? tip : null;
+  }
   const active = new Set<Promise<void>>();
   async function run(record: RecordData, resuming: boolean) {
     const j = record.job;
@@ -495,14 +516,11 @@ export function createWorker(
     async function verify(expected: string, justPushed = false) {
       const { branch, head } = await read(justPushed);
       if (branch === record.branch && head === expected) return;
-      if (unconfirmed(j)) {
-        // Newer commits may sit on top of the fix.
-        if (!(await gh.reached(j.pr, j.tip!)))
-          throw new Lost(
-            "PR moved and the fix did not reach it. Check the branch, then send the comments again."
-          );
-        checkpoint(pushed);
-      }
+      if (unanswered(record) || (unconfirmed(j) && !(await gh.landed(j.tip!))))
+        throw new Lost(
+          "PR moved before this group finished. Check the branch, then send the comments again."
+        );
+      if (unconfirmed(j)) checkpoint(pushed);
       check(
         j.stage !== pushed ||
           branch !== record.branch ||
@@ -561,11 +579,13 @@ export function createWorker(
     try {
       let fresh = !resuming;
       if (resuming && unconfirmed(j) && j.tip !== j.head) {
-        // Still at the original head: the push never landed, so make the fix
+        // Still at the original head: if the push never landed, make the fix
         // again. The runner's own fetch and push lease reject a moved branch.
         const { branch, head } = await read(true);
-        fresh = branch === record.branch && head === j.head;
-        if (fresh) checkpoint(preparing);
+        if (branch === record.branch && head === j.head) {
+          fresh = !(await gh.landed(j.tip!));
+          checkpoint(fresh ? preparing : pushed);
+        }
       }
       if (fresh) {
         await verify(j.head);
@@ -584,6 +604,7 @@ export function createWorker(
               result.run.runId &&
               result.run.threadId &&
               sha(result.tip) &&
+              sha(result.baseline) &&
               result.patch.length <= 500000 &&
               result.summary.trim() &&
               result.summary.length < 58000,
@@ -593,10 +614,13 @@ export function createWorker(
           j.fixRun = result.run;
           j.tip = result.tip;
           j.patch = result.patch;
+          j.baseline = result.baseline;
           record.summary = result.summary;
           checkpoint(pushing);
-          if (j.tip !== j.head) await result.push();
-          checkpoint(pushed);
+          if (j.tip !== j.head) {
+            await result.push();
+            checkpoint(pushed);
+          }
         } finally {
           await result.dispose?.();
         }
@@ -605,7 +629,7 @@ export function createWorker(
         j.tip && record.summary && j.fixRun,
         "Interrupted before push. Inspect and start a new group."
       );
-      await verify(j.tip, j.stage === pushed && j.tip !== j.head);
+      await verify(j.tip, j.stage === pushed);
       const link =
         j.tip !== j.head
           ? "Fixed in [" +
@@ -644,13 +668,11 @@ export function createWorker(
       j.status = "done";
       checkpoint("Complete");
     } catch (error) {
-      // The PR's commits lack the tip, or the runner fetched the branch at its
-      // original head before stopping: an earlier push never landed.
+      // Stopped while making a fix again, or found that nothing came of it.
       if (
-        unconfirmed(j) &&
-        (error instanceof Lost ||
-          error instanceof ProviderPaused ||
-          error instanceof CheckFailed)
+        error instanceof Lost ||
+        (unconfirmed(j) &&
+          (error instanceof ProviderPaused || error instanceof CheckFailed))
       )
         forget(record);
       if (error instanceof ProviderPaused) {
@@ -670,7 +692,7 @@ export function createWorker(
             j.stage +
             ". Inspect the PR and worker configuration.";
       // Without a tip nothing was pushed, so a fresh submission may reclaim the
-      // inputs. Older grouped jobs keep them unless their push was lost.
+      // inputs. Older grouped jobs keep them unless their work was lost.
       store.fail(record, !j.tip && (!!record.direct || error instanceof Lost));
     }
   }
@@ -802,9 +824,10 @@ export function createWorker(
         ids.length <= 1000,
       "Invalid instructions."
     );
-    const [info, commits] = await Promise.all([gh.inbox(pr), gh.commits(pr)]);
-    const { items, head, branch } = info;
-    const history = { commits, complete: complete(info, commits) };
+    const [{ items, head, branch }, landed] = await Promise.all([
+      gh.inbox(pr),
+      landings(repo, pr),
+    ]);
     const selected = items.filter((i) => store.unsent(i.reply));
     check(
       head === input.head &&
@@ -822,7 +845,7 @@ export function createWorker(
       pr,
       id,
       head,
-      baseline: store.baseline(pr, history) ?? head,
+      baseline: store.baseline(pr) ?? head,
       replies: selected.map(({ root, reply }) => ({ root, reply })),
       status: "running",
       stage: preparing,
@@ -842,7 +865,7 @@ export function createWorker(
       }),
     };
     try {
-      store.insert(record, history);
+      store.insert(record, landed);
     } catch {
       throw new Problem("PR busy or comments already sent. Refresh status.");
     }
@@ -876,17 +899,16 @@ export function createWorker(
   app.get("/preflight", async (c) => {
     const pr = Number(c.req.query("pr"));
     check(positive(pr), "Invalid PR.");
-    const { store, gh } = repository(c.req.query("repo"));
-    const history = await gh.inspect(
+    const repo = c.req.query("repo") ?? "";
+    const { head, commits, suggested } = await repository(repo).gh.inspect(
       pr,
       (c.req.query("roots") ?? "").split(",").map(Number)
     );
-    const { head, commits, suggested } = history;
     return c.json({
       head,
       commits,
       suggested,
-      baseline: store.baseline(pr, history),
+      baseline: reviewed(repo, pr, commits),
     });
   });
   app.post(
@@ -928,11 +950,14 @@ export function createWorker(
         return c.json(prior.job);
       }
       check(input.pauseId === undefined, "Unknown paused group.");
-      const info = await gh.inspect(pr, rootsOf(replies));
+      const [info, landed] = await Promise.all([
+        gh.inspect(pr, rootsOf(replies)),
+        landings(repo, pr),
+      ]);
       check(
         head === info.head &&
           info.commits.includes(baseline) &&
-          baseline === (store.baseline(pr, info) ?? baseline),
+          baseline === (reviewed(repo, pr, info.commits) ?? baseline),
         "Head or baseline changed. Reload the review."
       );
       for (const r of replies) {
@@ -979,7 +1004,7 @@ export function createWorker(
       const concurrent = store.previous(data);
       if (concurrent) return c.json(concurrent.job);
       try {
-        store.insert(record, info);
+        store.insert(record, landed);
       } catch {
         throw new Problem(
           "PR busy or reply already submitted. Refresh status."

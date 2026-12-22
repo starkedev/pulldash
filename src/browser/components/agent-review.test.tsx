@@ -344,10 +344,20 @@ test("instructions return only when no fix came of them and the form is free", (
   expect(
     settleDraft({ message: "second", id: "new", held }, [newer, paused])
   ).toEqual(back);
+  // Until the worker says whether that push landed, neither drop nor return it.
+  for (const stage of ["Preparing fix", "Checking push"]) {
+    const unsettled = old({
+      status: "failed",
+      retryable: true,
+      stage,
+      tip: "fix",
+    });
+    expect(settleDraft(waiting, [newer, unsettled])).toBe(waiting);
+  }
   // Used instructions never return.
   for (const jobs of [
     [old({ status: "done" })],
-    [newer, old({ status: "paused", tip: "fix" })],
+    [newer, old({ status: "paused", stage: "Claude review", tip: "fix" })],
   ])
     expect(settleDraft(waiting, jobs)).toEqual({ message: "", held: [] });
 });
