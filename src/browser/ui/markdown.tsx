@@ -4,8 +4,8 @@ import {
   useCallback,
   useRef,
   useEffect,
+  useLayoutEffect,
   useMemo,
-  useId,
   createContext,
   useContext,
   createElement,
@@ -48,16 +48,25 @@ import { Dialog, DialogContent, DialogTitle } from "./dialog";
 import {
   buildHtmlPreviewSrcDoc,
   clampPreviewHeight,
+  createPreviewFrameId,
   extractHtmlPreviewBlocks,
   extractHtmlPreviewSegments,
+  extractMediaRefs,
+  HTML_PREVIEW_READY_EVENT,
   HTML_PREVIEW_RESIZE_EVENT,
   HTML_PREVIEW_SANDBOX,
-  HTML_PREVIEW_THEME_EVENT,
   isHtmlPreviewLang,
   parsePreviewTitleFromMeta,
+  previewMediaItems,
+  rewriteMediaRefs,
   type ExtractedHtmlPreviewBlock,
   type PreviewTheme,
 } from "../lib/html-preview";
+import {
+  createPreviewFrameChannel,
+  createPreviewMediaLoader,
+  NO_PREVIEW_MEDIA,
+} from "../lib/preview-media";
 
 interface MarkdownProps {
   children: string;
@@ -74,6 +83,16 @@ interface MarkdownProps {
    * inside a strictly sandboxed iframe (used for PR descriptions).
    */
   allowHtmlPreview?: boolean;
+  /**
+   * Whether the parent PR has already been merged (used to tailor placeholder
+   * copy when self-hosted `pulldash-media://` assets have been cleaned up).
+   */
+  prMerged?: boolean;
+  /**
+   * `prMediaPath` of the PR being viewed, never of anything the content names:
+   * previews load only this PR's media, and none without it.
+   */
+  mediaPath?: string | null;
 }
 
 // Pattern to match @mentions (GitHub-style: @username)
@@ -331,12 +350,14 @@ function useResolvedTheme(): PreviewTheme {
 export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
   html,
   title,
+  prMerged = false,
+  mediaPath,
 }: {
   html: string;
   title?: string;
+  prMerged?: boolean;
+  mediaPath?: string | null;
 }) {
-  const reactId = useId();
-  const frameId = `pd-html-preview-${reactId}`;
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const hostTheme = useResolvedTheme();
   const [themeOverride, setThemeOverride] = useState<PreviewTheme | null>(null);
@@ -347,53 +368,85 @@ export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
   const [collapsed, setCollapsed] = useState(false);
   const [showSource, setShowSource] = useState(false);
 
-  const srcDoc = useMemo(
+  const mediaIds = useMemo(() => extractMediaRefs(html), [html]);
+  const [media, setMedia] = useState(NO_PREVIEW_MEDIA);
+  const mediaLoaderRef = useRef<ReturnType<
+    typeof createPreviewMediaLoader
+  > | null>(null);
+
+  useEffect(() => {
+    const loader = createPreviewMediaLoader(setMedia);
+    mediaLoaderRef.current = loader;
+    return () => loader.dispose();
+  }, []);
+
+  // Keyed on the referenced media, not `html`: editing text keeps what's loaded
+  const mediaKey = mediaPath
+    ? mediaIds.map((id) => mediaPath + id).join("\n")
+    : "";
+  useEffect(() => {
+    mediaLoaderRef.current?.sync(mediaKey ? mediaKey.split("\n") : []);
+  }, [mediaKey]);
+
+  const mediaItems = useMemo(
     () =>
-      buildHtmlPreviewSrcDoc(html, {
-        frameId,
-        theme: initialThemeRef.current,
-      }),
-    [html, frameId]
+      previewMediaItems(
+        mediaIds,
+        mediaPath,
+        media,
+        prMerged ? "Media cleaned up after merge" : "Media unavailable"
+      ),
+    [mediaIds, mediaPath, media, prMerged]
+  );
+  const mediaLoading = mediaItems.length < mediaIds.length;
+  const mediaFailed = mediaItems.some((item) => typeof item.media === "string");
+
+  // A new ID, and so a new document, whenever the HTML or the PR changes
+  const { frameId, srcDoc } = useMemo(() => {
+    const frameId = createPreviewFrameId();
+    const srcDoc = buildHtmlPreviewSrcDoc(rewriteMediaRefs(html), {
+      frameId,
+      theme: initialThemeRef.current,
+    });
+    return { frameId, srcDoc };
+  }, [html, mediaPath]);
+
+  // Layout effects, so these run before the new document can say it is ready,
+  // which it does once per load. Collapsing or viewing source unmounts the iframe;
+  // showing it again loads a new document.
+  const [channel] = useState(createPreviewFrameChannel);
+  const frameShown = !collapsed && !showSource;
+  useLayoutEffect(() => channel.disconnect(), [channel, srcDoc, frameShown]);
+  useLayoutEffect(() => channel.setMedia(mediaItems), [channel, mediaItems]);
+  useLayoutEffect(
+    () => channel.setTheme(effectiveTheme),
+    [channel, effectiveTheme]
   );
 
-  // Listen for height resize messages strictly from this iframe instance
-  useEffect(() => {
+  // Listen for ready and height resize messages strictly from this iframe
+  // instance and the document we loaded in it
+  useLayoutEffect(() => {
     if (typeof window === "undefined") return;
 
     const handleMessage = (event: MessageEvent) => {
       if (event.source !== iframeRef.current?.contentWindow) return;
       const data = event.data;
-      if (
-        !data ||
-        typeof data !== "object" ||
-        data.type !== HTML_PREVIEW_RESIZE_EVENT ||
-        data.frameId !== frameId ||
-        typeof data.height !== "number"
-      ) {
+      if (!data || typeof data !== "object" || data.frameId !== frameId) {
         return;
       }
-      setHeight(clampPreviewHeight(data.height));
+      if (data.type === HTML_PREVIEW_READY_EVENT && event.ports.length === 1) {
+        channel.connect(event.ports[0]);
+      } else if (
+        data.type === HTML_PREVIEW_RESIZE_EVENT &&
+        typeof data.height === "number"
+      ) {
+        setHeight(clampPreviewHeight(data.height));
+      }
     };
 
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [frameId]);
-
-  // Sync theme changes live without reloading iframe state. Collapsing or
-  // viewing source unmounts the iframe, which reloads with the initial theme;
-  // a message posted before its bridge script runs is lost, so post again on
-  // load.
-  const postTheme = useCallback(() => {
-    iframeRef.current?.contentWindow?.postMessage(
-      {
-        type: HTML_PREVIEW_THEME_EVENT,
-        frameId,
-        theme: effectiveTheme,
-      },
-      "*"
-    );
-  }, [effectiveTheme, frameId]);
-  useEffect(postTheme, [postTheme]);
+  }, [frameId, channel]);
 
   const handleToggleTheme = useCallback(() => {
     setThemeOverride((prev) => {
@@ -425,6 +478,16 @@ export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
           <span className="px-1.5 py-0.5 text-[10px] font-normal rounded border border-border text-muted-foreground shrink-0">
             sandboxed
           </span>
+          {mediaLoading && (
+            <span className="px-1.5 py-0.5 text-[10px] font-normal rounded border border-border text-muted-foreground shrink-0">
+              loading media…
+            </span>
+          )}
+          {mediaFailed && (
+            <span className="px-1.5 py-0.5 text-[10px] font-normal rounded border border-border text-muted-foreground shrink-0">
+              {prMerged ? "media cleaned up" : "media unavailable"}
+            </span>
+          )}
         </button>
 
         <div className="flex items-center gap-1 shrink-0">
@@ -481,7 +544,6 @@ export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
             sandbox={HTML_PREVIEW_SANDBOX}
             referrerPolicy="no-referrer"
             srcDoc={srcDoc}
-            onLoad={postTheme}
             className="block w-full border-0 bg-transparent"
             style={{ height: `${height}px` }}
           />
@@ -752,10 +814,14 @@ function HtmlWithMentions({
   html,
   rawMarkdown,
   allowHtmlPreview = false,
+  prMerged = false,
+  mediaPath,
 }: {
   html: string;
   rawMarkdown?: string;
   allowHtmlPreview?: boolean;
+  prMerged?: boolean;
+  mediaPath?: string | null;
 }) {
   const rawBlocks = useMemo(
     () =>
@@ -772,8 +838,8 @@ function HtmlWithMentions({
   const imagePreview = useImagePreview();
 
   const rendered = useMemo(
-    () => renderNodes(nodes, imagePreview?.openPreview),
-    [nodes, imagePreview]
+    () => renderNodes(nodes, imagePreview?.openPreview, prMerged, mediaPath),
+    [nodes, imagePreview, prMerged, mediaPath]
   );
 
   return <>{rendered}</>;
@@ -781,15 +847,21 @@ function HtmlWithMentions({
 
 function renderNodes(
   nodes: HtmlNode[],
-  openPreview?: (src: string, alt?: string) => void
+  openPreview?: (src: string, alt?: string) => void,
+  prMerged = false,
+  mediaPath?: string | null
 ): React.ReactNode {
-  return nodes.map((node, index) => renderNode(node, index, openPreview));
+  return nodes.map((node, index) =>
+    renderNode(node, index, openPreview, prMerged, mediaPath)
+  );
 }
 
 function renderNode(
   node: HtmlNode,
   key: number,
-  openPreview?: (src: string, alt?: string) => void
+  openPreview?: (src: string, alt?: string) => void,
+  prMerged = false,
+  mediaPath?: string | null
 ): React.ReactNode {
   if (node.type === "text") {
     return node.content;
@@ -801,6 +873,8 @@ function renderNode(
         key={key}
         html={node.content ?? ""}
         title={node.title}
+        prMerged={prMerged}
+        mediaPath={mediaPath}
       />
     );
   }
@@ -893,7 +967,7 @@ function renderNode(
     }
 
     const children = node.children
-      ? renderNodes(node.children, openPreview)
+      ? renderNodes(node.children, openPreview, prMerged, mediaPath)
       : null;
     return createElement(node.tag, { key, ...safeAttributes }, children);
   }
@@ -989,6 +1063,8 @@ export const Markdown = memo(function Markdown({
   emptyState,
   html,
   allowHtmlPreview = false,
+  prMerged = false,
+  mediaPath,
 }: MarkdownProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [isEmpty, setIsEmpty] = useState(false);
@@ -1026,6 +1102,8 @@ export const Markdown = memo(function Markdown({
             html={html}
             rawMarkdown={children}
             allowHtmlPreview={allowHtmlPreview}
+            prMerged={prMerged}
+            mediaPath={mediaPath}
           />
         </div>
       </ImagePreviewProvider>
@@ -1045,6 +1123,8 @@ export const Markdown = memo(function Markdown({
               key={`preview-${index}`}
               html={segment.html}
               title={segment.title}
+              prMerged={prMerged}
+              mediaPath={mediaPath}
             />
           ) : (
             <MarkdownChunk key={`md-${index}`} content={segment.content} />

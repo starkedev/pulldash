@@ -5,6 +5,13 @@
 // (including when wrapped inside <details><summary>...</summary>...</details>
 // so github.com stays tidy), rendered inside a strictly sandboxed iframe.
 
+import {
+  isMediaId,
+  isVideoMediaId,
+  PULLDASH_MEDIA_SCHEME,
+} from "../../api/media-id";
+import type { PreviewMediaItem, PreviewMediaState } from "./preview-media";
+
 export type HtmlPreviewLang = "html-preview" | "pr-html";
 export type PreviewTheme = "dark" | "light";
 
@@ -39,7 +46,8 @@ export const HTML_PREVIEW_MIN_HEIGHT = 48;
 export const HTML_PREVIEW_MAX_HEIGHT = 4000;
 export const HTML_PREVIEW_RESIZE_EVENT =
   "pulldash:html-preview:resize" as const;
-export const HTML_PREVIEW_THEME_EVENT = "pulldash:html-preview:theme" as const;
+/** Sent by a new preview document, with the MessagePort it listens on. */
+export const HTML_PREVIEW_READY_EVENT = "pulldash:html-preview:ready" as const;
 
 const PREVIEW_LANGS = new Set<string>(["html-preview", "pr-html"]);
 
@@ -411,8 +419,9 @@ export function clampPreviewHeight(height: number): number {
 /**
  * Defensive CSP for sandboxed PR HTML previews.
  * Allows self-contained inline styles, inline scripts, inline SVG, canvas,
- * and data:/https: images/fonts while blocking network exfiltration (fetch,
- * XHR, WebSockets, form submission, external scripts).
+ * and data:/https:/blob: images/media (blob: URLs are made inside the
+ * frame, for Pulldash-hosted PR media) while blocking network exfiltration (fetch, XHR,
+ * WebSockets, form submission, external scripts).
  */
 export const HTML_PREVIEW_CSP = [
   "default-src 'none'",
@@ -420,8 +429,107 @@ export const HTML_PREVIEW_CSP = [
   "script-src 'unsafe-inline'",
   "img-src data: https: blob:",
   "font-src data: https:",
-  "media-src data: https:",
+  "media-src data: https: blob:",
 ].join("; ");
+
+const MEDIA_REF_PATTERN = new RegExp(
+  `${PULLDASH_MEDIA_SCHEME.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([0-9a-f]{64}\\.(?:png|jpg|webp|gif|mp4|webm))(?![a-zA-Z0-9._-])`,
+  "g"
+);
+
+const TRANSPARENT_PIXEL_DATA_URI =
+  "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+function escapeSvgText(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/**
+ * Self-contained SVG data URI shown for unavailable or post-merge cleaned-up
+ * image refs inside sandboxed previews.
+ */
+export function buildUnavailableMediaDataUri(
+  label = "Media unavailable"
+): string {
+  const safeLabel = escapeSvgText(label);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="120" viewBox="0 0 480 120"><rect width="480" height="120" rx="8" fill="#1f242c" stroke="#30363d"/><text x="240" y="65" fill="#8b949e" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="14" text-anchor="middle">${safeLabel}</text></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+/**
+ * Extract unique, strictly validated media IDs referenced via
+ * `pulldash-media://<64-hex>.<ext>` in an HTML preview block.
+ */
+export function extractMediaRefs(html: string): string[] {
+  if (!html || !html.includes(PULLDASH_MEDIA_SCHEME)) return [];
+  const seen = new Set<string>();
+  const ids: string[] = [];
+
+  for (const match of html.matchAll(MEDIA_REF_PATTERN)) {
+    const id = match[1];
+    if (!isMediaId(id) || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+
+  return ids;
+}
+
+const PENDING_MEDIA_MARK = "#pulldash-media-";
+
+/**
+ * Stand-in for media that is still loading: a transparent pixel (or an empty
+ * video), tagged with the ID so the bridge script can find and replace it.
+ */
+function pendingMediaSrc(id: string): string {
+  const src = isVideoMediaId(id) ? "data:," : TRANSPARENT_PIXEL_DATA_URI;
+  return `${src}${PENDING_MEDIA_MARK}${id}`;
+}
+
+/**
+ * Replace validated `pulldash-media://<id>` references inside raw preview HTML
+ * with placeholders. The bridge script fills them in as media arrives, so a
+ * late item never reloads the iframe (which would restart media already
+ * showing).
+ */
+export function rewriteMediaRefs(html: string): string {
+  if (!html || !html.includes(PULLDASH_MEDIA_SCHEME)) return html;
+  return html.replace(MEDIA_REF_PATTERN, (_match, id: string) =>
+    pendingMediaSrc(id)
+  );
+}
+
+/**
+ * What to put in place of each placeholder, for the referenced `ids` that have
+ * settled. Media is looked up under `mediaPath`, the viewed PR's own URL
+ * prefix; without one, none is available. Failed images get a label; for video,
+ * the header badge says why.
+ */
+export function previewMediaItems(
+  ids: string[],
+  mediaPath: string | null | undefined,
+  media: PreviewMediaState,
+  unavailableLabel?: string
+): PreviewMediaItem[] {
+  return ids.flatMap((id) => {
+    const placeholder = pendingMediaSrc(id);
+    if (mediaPath) {
+      const blob = media.resolved.get(mediaPath + id);
+      if (blob) return { placeholder, media: blob };
+      if (!media.failed.has(mediaPath + id)) return [];
+    }
+    return {
+      placeholder,
+      media: isVideoMediaId(id)
+        ? ""
+        : buildUnavailableMediaDataUri(unavailableLabel),
+    };
+  });
+}
 
 function buildBaseThemeStyles(): string {
   return `<style data-pulldash-base>
@@ -494,7 +602,7 @@ img, svg, canvas, video {
 function buildBridgeScript(frameId: string): string {
   const safeFrameId = JSON.stringify(frameId);
   const resizeEvent = JSON.stringify(HTML_PREVIEW_RESIZE_EVENT);
-  const themeEvent = JSON.stringify(HTML_PREVIEW_THEME_EVENT);
+  const readyEvent = JSON.stringify(HTML_PREVIEW_READY_EVENT);
 
   return `<script data-pulldash-bridge>
 (function () {
@@ -535,18 +643,77 @@ function buildBridgeScript(frameId: string): string {
     }
   }
 
-  window.addEventListener("message", function (event) {
-    // Only Pulldash (the parent) sets the theme, not other frames or the page.
-    if (!event || event.source !== window.parent) return;
-    var data = event.data;
-    if (!data || data.type !== ${themeEvent} || data.frameId !== frameId) return;
-    var theme = data.theme === "light" ? "light" : "dark";
+  var mediaMark = ${JSON.stringify(PENDING_MEDIA_MARK)};
+  // Placeholder -> src, for the media received so far
+  var sources = Object.create(null);
+
+  function fillText(text, swaps) {
+    if (text.indexOf(mediaMark) === -1 && text.indexOf("blob:") === -1) return text;
+    for (var from in swaps) text = text.split(from).join(swaps[from]);
+    return text;
+  }
+
+  // Swap settled media into an element still holding a placeholder. Elements
+  // without one are left alone, so media that is already showing keeps going.
+  function fillElement(el, swaps) {
+    var changed = false;
+    Array.prototype.forEach.call(el.attributes, function (attr) {
+      var next = fillText(attr.value, swaps);
+      if (next === attr.value) return;
+      attr.value = next;
+      changed = true;
+    });
+    if (el.tagName === "STYLE") {
+      var css = fillText(el.textContent, swaps);
+      if (css !== el.textContent) el.textContent = css;
+    }
+    // A <video> doesn't retry on its own when one of its <source>s changes
+    var player = el.parentNode;
+    if (changed && el.tagName === "SOURCE" && player && player.load && !player.readyState) {
+      player.load();
+    }
+  }
+
+  function fillTree(root, swaps) {
+    if (!root.querySelectorAll) return;
+    if (root.attributes) fillElement(root, swaps);
+    Array.prototype.forEach.call(root.querySelectorAll("*"), function (el) {
+      fillElement(el, swaps);
+    });
+  }
+
+  function receiveMedia(items) {
+    if (!Array.isArray(items)) return;
+    var swaps = Object.create(null);
+    var replaced = [];
+    items.forEach(function (item) {
+      if (!item || typeof item.placeholder !== "string") return;
+      if (item.placeholder.indexOf(mediaMark) === -1) return;
+      var isBlob = item.media instanceof Blob;
+      if (!isBlob && typeof item.media !== "string") return;
+      var src = isBlob ? URL.createObjectURL(item.media) : item.media;
+      var previous = sources[item.placeholder];
+      if (previous && previous.indexOf("blob:") === 0) {
+        swaps[previous] = src;
+        replaced.push(previous);
+      }
+      swaps[item.placeholder] = sources[item.placeholder] = src;
+    });
+    fillTree(document, swaps);
+    // The rest are freed with this document
+    replaced.forEach(function (url) {
+      URL.revokeObjectURL(url);
+    });
+  }
+
+  function applyTheme(theme) {
+    if (theme !== "light" && theme !== "dark") return;
     var el = document.documentElement;
     el.setAttribute("data-theme", theme);
     el.classList.toggle("dark", theme === "dark");
     el.classList.toggle("light", theme === "light");
     postHeight();
-  });
+  }
 
   if (typeof ResizeObserver !== "undefined") {
     var ro = new ResizeObserver(function () {
@@ -558,7 +725,14 @@ function buildBridgeScript(frameId: string): string {
   }
 
   if (typeof MutationObserver !== "undefined" && document.body) {
-    var mo = new MutationObserver(function () {
+    var mo = new MutationObserver(function (records) {
+      // A script may insert a placeholder later, e.g. an image carousel
+      records.forEach(function (record) {
+        if (record.type === "attributes") fillElement(record.target, sources);
+        else Array.prototype.forEach.call(record.addedNodes, function (node) {
+          fillTree(node, sources);
+        });
+      });
       postHeight();
     });
     mo.observe(document.body, { childList: true, subtree: true, attributes: true });
@@ -571,8 +745,29 @@ function buildBridgeScript(frameId: string): string {
   }
   requestAnimationFrame(postHeight);
   postHeight();
+
+  // Last, so messages only come once everything above is in place. Only the
+  // parent gets the other end of this channel, so only it can send any.
+  var channel = new MessageChannel();
+  channel.port1.onmessage = function (event) {
+    if (!event.data) return;
+    applyTheme(event.data.theme);
+    receiveMedia(event.data.media);
+  };
+  window.parent.postMessage({ type: ${readyEvent}, frameId: frameId }, "*", [channel.port2]);
 })();
 </script>`;
+}
+
+/**
+ * An unguessable ID for one preview document. It is only written into that
+ * document, so another page in the frame can't answer in its name, unless the
+ * document's own script passes the ID on.
+ */
+export function createPreviewFrameId(): string {
+  return Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) =>
+    n.toString(36)
+  ).join("-");
 }
 
 /**

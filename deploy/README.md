@@ -116,3 +116,41 @@ Agents can review PRs and submit chosen replies through the [Pull CLI](cli.md). 
 When T3 confirms a Codex or Claude usage limit, agy automatically takes over that step. Each review uses a fresh thread, even when agy also made the fix. Other provider failures or an unavailable fallback pause the group. Check sign-in and usage limits in T3. Resume the latest group in Pulldash. Before a fix, the worker checks the branch and retries the fix. After a push, it resumes the review on the saved patch. It never switches to a paid API. A newer group supersedes an older pause and releases its comments if no fix reached GitHub, so they can be sent again.
 
 If a publication or review fails after a push, check the remote branch and thread. Resume the latest failed group to verify the pushed commit and reconcile any outstanding comment. If the push was never confirmed, the worker asks GitHub for the fix commit. If GitHub does not have it and the branch is still at its original commit, the worker prepares the fix again. If the branch moved, it stops and releases the comments. If the fix landed, even if a rebase then dropped it, or GitHub gives no clear answer, the comments stay claimed. If the branch moves before an answer without edits is posted, the comments are released. It will not repeat an uncertain comment. If it cannot confirm the outcome, inspect the PR before starting a fresh group. A restart resumes interrupted jobs from recorded checkpoints. Keep the database across restarts.
+
+## 6. Self-Hosted Screenshots & Videos for PR HTML Previews
+
+Instead of base64-inlining large screenshots or videos into GitHub PR bodies, self-hosted instances can enable Pulldash's local media store (`PULLDASH_MEDIA_DIR` + `PULLDASH_MEDIA_TOKEN` in `~/.config/pulldash/env`):
+
+- **Allowed formats (verified by magic bytes):** PNG, JPEG, WebP, GIF, MP4, WebM (default max 25 MiB per asset via `PULLDASH_MEDIA_MAX_BYTES`).
+- **Served per PR:** `GET /api/media/pr/<owner>/<repo>/<number>/<id>` answers only when that PR's own upload record lists the file and the owner is in `PULLDASH_ORGS` (if set). Anything else is a 404, so copying an ID into another PR shows nothing: upload the file for each PR that uses it. Pulldash does not check GitHub permissions here: anyone who can reach the server and knows the PR and ID can fetch the file.
+- **Private by default:** The browser fetches the viewed PR's media from the parent Pulldash origin (carrying your Cloudflare Access or reverse-proxy session) and hands the file to the strictly sandboxed preview iframe (`sandbox="allow-scripts"`, no `allow-same-origin`), which shows it through its own `blob:` URL.
+- **Readable by the PR's own preview:** Scripts in a PR's preview can read the media uploaded for that same PR, and can send it elsewhere. Only upload what everyone who can edit that PR's description may see.
+- **Cleanup on PR merge:** Set `PULLDASH_WEBHOOK_SECRET` and point a GitHub `pull_request` webhook (content type `application/json`, same secret) at `POST /api/media/webhook`. GitHub's signed merge notice then deletes the PR's media, wherever the PR was merged. If Pulldash sits behind an auth proxy, let that one path through: the signature authenticates it.
+- **Expiry:** Without a webhook, media stays until `PULLDASH_MEDIA_TTL_DAYS` (default `30`) after the PR's last upload. Expired media, and files of that age left by an interrupted upload, are swept on the next upload.
+- **Fail-safe:** Media still used by another PR is kept. If a PR's record under `prs/` can't be read, cleanup deletes nothing and logs the file to repair or remove. If `prs/` itself is missing while `blobs/` has media, uploads fail until you restore it, or create it empty to let the unrecorded media expire.
+
+### Uploading and embedding media
+
+```sh
+curl -fsS -X POST http://127.0.0.1:3002/api/media \
+  -H "Authorization: Bearer $PULLDASH_MEDIA_TOKEN" \
+  -F "repo=your-org/your-repo" \
+  -F "pr=123" \
+  -F "file=@walkthrough.webm"
+```
+
+The response returns a content-addressed `ref` (`pulldash-media://<sha256>.<ext>`) to embed inside an `html-preview` block:
+
+````markdown
+```html-preview title="UI Walkthrough"
+<img src="pulldash-media://<sha256>.webp" alt="Before and after" />
+<video controls muted playsinline src="pulldash-media://<sha256>.webm"></video>
+```
+````
+
+To delete a PR's media from CI or scripts (requires the media token):
+
+```sh
+curl -fsS -X DELETE http://127.0.0.1:3002/api/media/pr/your-org/your-repo/123 \
+  -H "Authorization: Bearer $PULLDASH_MEDIA_TOKEN"
+```

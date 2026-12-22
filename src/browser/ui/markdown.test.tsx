@@ -311,6 +311,23 @@ test("parseHtmlToNodes keeps <details> wrapper when extra prose accompanies an h
   ).toBe(true);
 });
 
+test("HtmlPreviewFrame with pulldash-media refs stays strictly sandboxed and enables blob media-src", () => {
+  const vidId = `${"f".repeat(64)}.webm`;
+  const markup = renderToStaticMarkup(
+    <HtmlPreviewFrame
+      title="UI Walkthrough"
+      prMerged
+      html={`<video controls src="pulldash-media://${vidId}"></video>`}
+    />
+  );
+
+  expect(markup).toContain("UI Walkthrough");
+  expect(markup).toContain(`sandbox="${HTML_PREVIEW_SANDBOX}"`);
+  expect(markup).not.toContain("allow-same-origin");
+  expect(markup).toContain("media-src data: https: blob:");
+  expect(markup).not.toContain(`pulldash-media://${vidId}`);
+});
+
 test("comment HTML keeps disclosure tables without active content on either rendering path", () => {
   const body =
     '<details><summary>Test results</summary><table><tbody><tr><td>Passed</td></tr></tbody></table><script>alert(1)</script><iframe src="https://example.com"></iframe><a href="javascript:alert(2)" onclick="alert(3)">More</a></details>';
