@@ -327,3 +327,25 @@ test("HtmlPreviewFrame with pulldash-media refs stays strictly sandboxed and ena
   expect(markup).toContain("media-src data: https: blob:");
   expect(markup).not.toContain(`pulldash-media://${vidId}`);
 });
+
+test("comment HTML keeps disclosure tables without active content on either rendering path", () => {
+  const body =
+    '<details><summary>Test results</summary><table><tbody><tr><td>Passed</td></tr></tbody></table><script>alert(1)</script><iframe src="https://example.com"></iframe><a href="javascript:alert(2)" onclick="alert(3)">More</a></details>';
+  for (const html of [undefined, body]) {
+    const output = renderWithProviders(<Markdown html={html}>{body}</Markdown>);
+    expect(output).toContain("<details>");
+    expect(output).toContain("<summary>Test results</summary>");
+    expect(output).toContain("<table>");
+    expect(output).toContain("<td>Passed</td>");
+    expect(output).not.toMatch(/<script|<iframe|javascript:|onclick=/i);
+  }
+});
+
+test("comment HTML keeps GitHub shortcode emoji", () => {
+  const output = renderWithProviders(
+    <Markdown html='<p>Ship it <g-emoji class="g-emoji" alias="rocket">🚀</g-emoji></p>'>
+      {"Ship it :rocket:"}
+    </Markdown>
+  );
+  expect(output).toContain("🚀");
+});

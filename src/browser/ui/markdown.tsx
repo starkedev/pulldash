@@ -15,7 +15,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkGemoji from "remark-gemoji";
 import rehypeRaw from "rehype-raw";
-import rehypeSanitize from "rehype-sanitize";
+import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import rehypeHighlight from "rehype-highlight";
 import { cn } from "../cn";
 import { isMac } from "./keycap";
@@ -741,6 +741,15 @@ function parseNodeList(
   return result;
 }
 
+// Keep GitHub-rendered comments within the same tag set as raw Markdown.
+const commentTags = new Set([
+  ...defaultSchema.tagNames!,
+  "video",
+  "audio",
+  "track",
+  "g-emoji",
+]);
+
 function parseNode(node: Node, allowHtmlPreview: boolean): HtmlNode | null {
   if (node.nodeType === 3) {
     const text = node.textContent || "";
@@ -751,6 +760,7 @@ function parseNode(node: Node, allowHtmlPreview: boolean): HtmlNode | null {
   if (node.nodeType === 1) {
     const el = node as Element;
     const tag = el.tagName.toLowerCase();
+    if (!commentTags.has(tag)) return null;
 
     if (allowHtmlPreview) {
       const preview = getPreviewFromElement(el);
@@ -780,6 +790,12 @@ function parseNode(node: Node, allowHtmlPreview: boolean): HtmlNode | null {
     // Build attributes map
     const attributes: Record<string, string> = {};
     for (const attr of Array.from(el.attributes)) {
+      if (/^on/i.test(attr.name)) continue;
+      if (
+        ["href", "src", "poster"].includes(attr.name) &&
+        /^(?:javascript|data|vbscript):/i.test(attr.value.replace(/\s/g, ""))
+      )
+        continue;
       attributes[attr.name] = attr.value;
     }
 

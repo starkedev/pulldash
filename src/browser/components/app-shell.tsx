@@ -1,6 +1,7 @@
+import { createInstallStore } from "../lib/install";
 import { useServerScope } from "../contexts/server-scope";
 import { reviewPath, reviewOwner } from "../lib/review-path";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import {
   X,
@@ -31,6 +32,32 @@ import { version } from "../../../package.json";
 // ============================================================================
 // App Shell - Tab-based Layout
 // ============================================================================
+
+const androidInstall =
+  typeof window !== "undefined" && /Android/i.test(navigator.userAgent)
+    ? createInstallStore(
+        window,
+        window.matchMedia("(display-mode: standalone)").matches
+      )
+    : null;
+
+function InstallButton({
+  store,
+}: {
+  store: ReturnType<typeof createInstallStore>;
+}) {
+  const available = useSyncExternalStore(store.subscribe, store.available);
+  if (!available) return null;
+  return (
+    <button
+      type="button"
+      className="h-7 rounded-md px-2 text-xs font-medium text-primary hover:bg-white/5"
+      onClick={store.install}
+    >
+      Install
+    </button>
+  );
+}
 
 export function AppShell() {
   const {
@@ -126,9 +153,9 @@ export function AppShell() {
   return (
     <div className="h-screen flex flex-col overflow-hidden bg-background">
       {/* Native-style Tab Bar */}
-      <div className="h-9 bg-[#1a1a1a] flex items-center shrink-0 border-b border-border/50 app-drag-region">
+      <div className="h-9 bg-[#1a1a1a] flex items-center shrink-0 border-b border-border/50">
         {/* Logo with tooltip */}
-        <div className="h-full flex items-center gap-1.5 px-3 shrink-0 app-no-drag">
+        <div className="h-full flex items-center gap-1.5 px-3 shrink-0">
           <HoverCard openDelay={200} closeDelay={100}>
             <HoverCardTrigger asChild>
               <button className="flex items-center focus:outline-none">
@@ -155,7 +182,7 @@ export function AppShell() {
                   requests with a native-like experience.
                 </p>
                 <a
-                  href="https://github.com/coder/pulldash"
+                  href="https://github.com/starkedev/pulldash"
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex items-center gap-1.5 text-xs text-primary hover:underline"
@@ -169,7 +196,7 @@ export function AppShell() {
         </div>
 
         {/* Tabs */}
-        <div className="h-full flex-1 flex items-center gap-0.5 overflow-x-auto hide-scrollbar app-no-drag">
+        <div className="h-full flex-1 flex items-center gap-0.5 overflow-x-auto hide-scrollbar">
           {tabs.map((tab) => (
             <TabItem
               key={tab.id}
@@ -182,13 +209,13 @@ export function AppShell() {
         </div>
 
         {/* PR URL input & User menu */}
-        <div className="h-full flex items-center gap-2 pr-2 sm:pr-3 app-no-drag">
+        <div className="h-full flex items-center gap-2 pr-2 sm:pr-3">
           <div className="hidden sm:block">
             <PRUrlInput />
           </div>
           {!isAuthenticated && (
             <a
-              href="https://github.com/coder/pulldash"
+              href="https://github.com/starkedev/pulldash"
               target="_blank"
               rel="noopener noreferrer"
               className="flex items-center justify-center w-7 h-7 rounded-md text-muted-foreground hover:text-foreground hover:bg-white/5 transition-colors"
@@ -197,6 +224,7 @@ export function AppShell() {
               <Github className="w-4 h-4" />
             </a>
           )}
+          {androidInstall && <InstallButton store={androidInstall} />}
           <UserMenuButton />
         </div>
       </div>

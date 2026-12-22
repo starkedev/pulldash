@@ -3,20 +3,11 @@
   Pulldash
 </h1>
 
-![GitHub Release](https://img.shields.io/github/v/release/coder/pulldash) ![GitHub License](https://img.shields.io/github/license/coder/pulldash) ![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/coder/pulldash/ci.yml)
+Self-hosted GitHub pull request review, forked from [Coder’s Pulldash](https://github.com/coder/pulldash).
 
-Fast, filterable PR review. Entirely client-side.
+[Deploy the web app](deploy/README.md) or [configure T3 fixes and recordings](deploy/agent-runner.md). Single-organization deployments support short review links such as `/project/123` alongside `/owner/project/pull/123`.
 
-> [!WARNING]
-> Pulldash is WIP. Expect bugs.
-
-## Try It
-
-**Browser**: [pulldash.com](https://pulldash.com). Replace `github.com` with `pulldash.com` in any PR URL.
-
-**Desktop**: [Latest release](https://github.com/coder/pulldash/releases) for Linux, macOS, Windows.
-
-[![Example](./docs/screenshots/overview.png)](https://pulldash.com)
+![Example](./docs/screenshots/overview.png)
 
 ## Features
 
@@ -40,7 +31,7 @@ Fast, filterable PR review. Entirely client-side.
 
 ## How It Works
 
-GitHub's API supports [CORS](https://docs.github.com/en/rest/using-the-rest-api/using-cors-and-jsonp-to-make-cross-origin-requests), so Pulldash runs entirely client-side. No backend proxying your requests.
+The browser queries GitHub directly. The Bun server serves the app, handles device authorization and optionally runs T3 fixes in isolated checkouts.
 
 - **Web Worker pool**: Diff parsing and syntax highlighting run in workers sized to `navigator.hardwareConcurrency`. The main thread stays free for scrolling.
 
