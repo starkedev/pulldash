@@ -28,6 +28,7 @@ type Runner = {
     summary: string;
     recording?: Recording;
     patch: string;
+    baseline: string;
     push(): Promise<void>;
     dispose?(): Promise<void> | void;
   }>;
@@ -83,6 +84,8 @@ type Comment = {
   diff_hunk: string;
 };
 class Problem extends Error {}
+class Ineligible extends Problem {}
+class Lost extends Problem {}
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Problem(message);
 }
@@ -92,6 +95,29 @@ function positive(n: unknown): n is number {
 function sha(value: unknown) {
   return typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
 }
+const preparing = "Preparing fix";
+const pushing = "Checking push";
+const pushed = "Confirming push";
+// The tip is saved before the push, and "pushed" only once the push succeeds. In
+// the earlier stages only GitHub can say whether the tip landed.
+function unconfirmed(job: Job) {
+  return !!job.tip && (job.stage === preparing || job.stage === pushing);
+}
+function forget(record: RecordData) {
+  delete record.job.tip;
+  delete record.job.patch;
+  delete record.job.fixRun;
+  delete record.job.recorded;
+  delete record.job.recordingError;
+  delete record.summary;
+}
+// A group that needed no edits and has not posted its answer.
+function unanswered({ job, pending }: RecordData) {
+  return !!job.tip && job.tip === job.head && !job.comments.length && !pending;
+}
+// GitHub numbers issue comments, review comments and reviews independently, so
+// each kind claims its own range: negative, positive and below -(2 ** 52).
+const reviewClaim = (id: number) => -(2 ** 52 + id);
 function rootsOf(replies: Reply[]) {
   return [...new Set(replies.map((r) => r.root).filter(positive))];
 }
@@ -121,30 +147,26 @@ function github(
   config: Config & Target,
   send: (url: string, init: RequestInit) => Promise<Response>
 ) {
+  function call(path: string, body?: string) {
+    return send("https://api.github.com/repos/" + config.repo + path, {
+      method: body ? "POST" : "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        Authorization: "Bearer " + config.token,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "pulldash-worker",
+        "Content-Type": "application/json",
+      },
+      body: body ? JSON.stringify({ body }) : undefined,
+    });
+  }
   async function request<T>(
     path: string,
     body?: string,
     issues = false
   ): Promise<T> {
-    const response = await send(
-      "https://api.github.com/repos/" +
-        config.repo +
-        (issues ? "/issues/" : "/pulls/") +
-        path,
-      {
-        method: body ? "POST" : "GET",
-        redirect: "error",
-        signal: AbortSignal.timeout(15000),
-        headers: {
-          Authorization: "Bearer " + config.token,
-          Accept: "application/vnd.github+json",
-          "User-Agent": "pulldash-worker",
-          "Content-Type": "application/json",
-        },
-        body: body ? JSON.stringify({ body }) : undefined,
-      }
-    );
-    return readJSON(response);
+    return readJSON(await call((issues ? "/issues/" : "/pulls/") + path, body));
   }
   async function list<T>(
     pr: number,
@@ -181,25 +203,25 @@ function github(
       commits: number;
     }>(String(pr));
     const h = data.head;
-    check(
+    const eligible =
       data.state === "open" &&
-        data.user.login === config.author &&
-        h.repo?.full_name === config.repo &&
-        h.repo.archived === false &&
-        typeof h.repo.default_branch === "string" &&
-        h.repo.default_branch.trim() &&
-        typeof data.base?.ref === "string" &&
-        data.base.ref.trim() &&
-        typeof h.ref === "string" &&
-        h.ref &&
-        !h.ref.startsWith("-") &&
-        !/^(main|master)$/.test(h.ref) &&
-        h.ref.startsWith(config.prefix) &&
-        h.ref !== data.base.ref &&
-        h.ref !== h.repo.default_branch &&
-        sha(h.sha),
-      "Only open, trusted feature branches are eligible."
-    );
+      data.user.login === config.author &&
+      h.repo?.full_name === config.repo &&
+      h.repo.archived === false &&
+      typeof h.repo.default_branch === "string" &&
+      h.repo.default_branch.trim() &&
+      typeof data.base?.ref === "string" &&
+      data.base.ref.trim() &&
+      typeof h.ref === "string" &&
+      h.ref &&
+      !h.ref.startsWith("-") &&
+      !/^(main|master)$/.test(h.ref) &&
+      h.ref.startsWith(config.prefix) &&
+      h.ref !== data.base.ref &&
+      h.ref !== h.repo.default_branch &&
+      sha(h.sha);
+    if (!eligible)
+      throw new Ineligible("Only open, trusted feature branches are eligible.");
     return { head: h.sha, branch: h.ref, count: data.commits };
   }
   async function inspect(pr: number, roots: number[]) {
@@ -237,12 +259,26 @@ function github(
   }
   return {
     pull,
+    // A prepared commit reaches GitHub only through its push, and stays there
+    // after a rebase. Throws when GitHub gives no definite answer.
+    async landed(tip: string) {
+      const response = await call("/commits/" + tip);
+      await response.body?.cancel();
+      if (response.status === 404 || response.status === 422) return false;
+      check(
+        response.ok,
+        "Could not tell whether the fix reached GitHub. Resume to check it again."
+      );
+      return true;
+    },
     async inbox(pr: number) {
       const info = await pull(pr);
       const [inline, general, reviews] = await Promise.all([
         list<Comment>(pr, "comments"),
         list<Comment>(pr, "comments", true),
-        list<{ id: number; body: string | null; state: string }>(pr, "reviews"),
+        list<
+          Pick<Comment, "id" | "user"> & { body: string | null; state: string }
+        >(pr, "reviews"),
       ]);
       const automated =
         /^\*\*(Claude|Codex|agy) · (Review|Fix)\*\*|<!-- pulldash /i;
@@ -251,15 +287,23 @@ function github(
           .filter((r) => r.state === "PENDING" || automated.test(r.body ?? ""))
           .map((r) => r.id)
       );
-      const mine = (c: Comment) =>
+      const mine = (
+        c: Pick<Comment, "id" | "user"> & { body: string | null }
+      ) =>
         c.user?.login === config.author &&
         positive(c.id) &&
-        !automated.test(c.body);
-      // Issue comments and review comments have independent GitHub ID spaces.
+        !automated.test(c.body ?? "");
       const items = [
         ...general
           .filter(mine)
           .map((c) => ({ root: 0, reply: -c.id, body: c.body })),
+        ...reviews
+          .filter((r) => mine(r) && !excluded.has(r.id) && r.body?.trim())
+          .map((r) => ({
+            root: 0,
+            reply: reviewClaim(r.id),
+            body: r.body ?? "",
+          })),
         ...inline
           .filter(
             (c) => mine(c) && !excluded.has(c.pull_request_review_id ?? 0)
@@ -287,6 +331,8 @@ function github(
   };
 }
 
+// Whether each uncertain tip reached GitHub, or undefined if it could not say.
+type Landings = Map<string, boolean | undefined>;
 function history(db: Database, repo: string) {
   db.run(`CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, repo TEXT, pr INTEGER, state TEXT, data TEXT);
  CREATE UNIQUE INDEX IF NOT EXISTS active ON jobs(repo,pr) WHERE state='running';
@@ -317,28 +363,56 @@ function history(db: Database, repo: string) {
       [j.id, repo, j.pr, j.status, JSON.stringify(record)]
     );
   }
-  const insert = db.transaction((record: RecordData) => {
+  function release(job: string) {
+    db.run("DELETE FROM claims WHERE repo=? AND job=?", [repo, job]);
+  }
+  const stopped = (pr: number) =>
+    records(
+      `pr=? AND (state='paused' OR state='failed' AND json_extract(data,'$.job.retryable')=1)
+       ORDER BY rowid DESC`,
+      pr
+    );
+  const uncertain = (record: RecordData) =>
+    unconfirmed(record.job) && !unanswered(record);
+  // Only the newest group can resume, so an older one that came to nothing gives
+  // its comments back instead of holding them forever.
+  function supersede(pr: number, landings: Landings) {
+    for (const older of stopped(pr)) {
+      const { job } = older;
+      const landed = uncertain(older) ? landings.get(job.tip!) : true;
+      if (!job.tip || unanswered(older) || landed === false) {
+        forget(older);
+        job.retryable = false;
+        release(job.id);
+      } else if (landed && unconfirmed(job)) job.stage = pushed;
+      else continue;
+      save(older);
+    }
+  }
+  const insert = db.transaction((record: RecordData, landings: Landings) => {
     const j = record.job;
     check(
       !db.query("SELECT 1 FROM jobs WHERE id=?").get(j.id),
       "Duplicate request."
     );
+    supersede(j.pr, landings);
     save(record);
     for (const r of j.replies)
       db.run("INSERT INTO claims VALUES(?,?,?)", [repo, r.reply, j.id]);
   });
   return {
     save,
-    fail: db.transaction((record: RecordData) => {
+    fail: db.transaction((record: RecordData, reclaimable: boolean) => {
       save(record);
-      // A failed preparation cannot have pushed. A fresh submission may reclaim its inputs.
-      if (record.direct && !record.job.tip)
-        db.run("DELETE FROM claims WHERE repo=? AND job=?", [
-          repo,
-          record.job.id,
-        ]);
+      if (reclaimable) release(record.job.id);
     }),
     insert,
+    // Each answer is recorded on insert, so only unknown ones are asked again.
+    uncertain: (pr: number) =>
+      stopped(pr)
+        .filter(uncertain)
+        .slice(0, 5)
+        .map(({ job }) => job.tip!),
     byId: (pr: number, id: string) => records("pr=? AND id=?", pr, id)[0],
     unsent: (id: number) =>
       !db.query("SELECT 1 FROM claims WHERE repo=? AND reply=?").get(repo, id),
@@ -406,6 +480,25 @@ export function createWorker(
     check(selected, "Invalid repository.");
     return selected;
   }
+  // Asked before the insert, so no transaction waits for GitHub.
+  async function landings(repo: string, pr: number): Promise<Landings> {
+    const { gh, store } = repository(repo);
+    return new Map(
+      await Promise.all(
+        store
+          .uncertain(pr)
+          .map(
+            async (tip) =>
+              [tip, await gh.landed(tip).catch(() => undefined)] as const
+          )
+      )
+    );
+  }
+  // A rebase drops the last reviewed commit from the PR.
+  function reviewed(repo: string, pr: number, commits: string[]) {
+    const tip = repository(repo).store.baseline(pr);
+    return tip && commits.includes(tip) ? tip : null;
+  }
   const active = new Set<Promise<void>>();
   async function run(record: RecordData, resuming: boolean) {
     const j = record.job;
@@ -414,7 +507,7 @@ export function createWorker(
       j.stage = stage;
       store.save(record);
     }
-    async function verify(expected: string, justPushed = false) {
+    async function read(justPushed: boolean) {
       let current = await gh.pull(j.pr);
       // GitHub can briefly serve the old PR head after accepting a Git push.
       // Only re-read that exact predecessor, never retry the write.
@@ -426,10 +519,23 @@ export function createWorker(
           current = await gh.pull(j.pr);
         }
       }
+      return current;
+    }
+    async function verify(expected: string, justPushed = false) {
+      const { branch, head } = await read(justPushed);
+      if (branch === record.branch && head === expected) return;
+      if (unanswered(record) || (unconfirmed(j) && !(await gh.landed(j.tip!))))
+        throw new Lost(
+          "PR moved before this group finished. Check the branch, then send the comments again."
+        );
+      if (unconfirmed(j)) checkpoint(pushed);
       check(
-        current.branch === record.branch && current.head === expected,
-        "PR moved. Check the branch before submitting again."
+        j.stage !== pushed ||
+          branch !== record.branch ||
+          (head !== j.head && head !== j.tip),
+        "GitHub is still updating the branch. Resume to check it again."
       );
+      throw new Problem("PR moved. Check the branch before submitting again.");
     }
     async function publish(role: Role, run: Run<Provider>, text: string) {
       if (record.direct?.privateResponse) return;
@@ -479,7 +585,17 @@ export function createWorker(
       }
     }
     try {
-      if (!resuming) {
+      let fresh = !resuming;
+      if (resuming && unconfirmed(j) && j.tip !== j.head) {
+        // Still at the original head: if the push never landed, make the fix
+        // again. The runner's own fetch and push lease reject a moved branch.
+        const { branch, head } = await read(true);
+        if (branch === record.branch && head === j.head) {
+          fresh = !(await gh.landed(j.tip!));
+          checkpoint(fresh ? preparing : pushed);
+        }
+      }
+      if (fresh) {
         await verify(j.head);
         const result = await runner.prepare(
           j.repo,
@@ -496,6 +612,7 @@ export function createWorker(
               result.run.runId &&
               result.run.threadId &&
               sha(result.tip) &&
+              sha(result.baseline) &&
               result.patch.length <= 500000 &&
               result.summary.trim() &&
               result.summary.length < 58000,
@@ -505,7 +622,10 @@ export function createWorker(
           j.fixRun = result.run;
           j.tip = result.tip;
           j.patch = result.patch;
+          j.baseline = result.baseline;
           record.summary = result.summary;
+          delete j.recordingError;
+          delete j.recorded;
           if (result.recording) {
             if ("error" in result.recording)
               j.recordingError = result.recording.error;
@@ -519,8 +639,11 @@ export function createWorker(
               j.recorded = true;
             }
           }
-          checkpoint("Checking push");
-          if (j.tip !== j.head) await result.push();
+          checkpoint(pushing);
+          if (j.tip !== j.head) {
+            await result.push();
+            checkpoint(pushed);
+          }
         } finally {
           await result.dispose?.();
         }
@@ -529,7 +652,7 @@ export function createWorker(
         j.tip && record.summary && j.fixRun,
         "Interrupted before push. Inspect and start a new group."
       );
-      await verify(j.tip, !resuming && j.tip !== j.head);
+      await verify(j.tip, j.stage === pushed);
       const link =
         j.tip !== j.head
           ? "Fixed in [" +
@@ -568,6 +691,13 @@ export function createWorker(
       j.status = "done";
       checkpoint("Complete");
     } catch (error) {
+      // Stopped while making a fix again, or found that nothing came of it.
+      if (
+        error instanceof Lost ||
+        (unconfirmed(j) &&
+          (error instanceof ProviderPaused || error instanceof CheckFailed))
+      )
+        forget(record);
       if (error instanceof ProviderPaused) {
         j.status = "paused";
         j.stage = error.provider + (j.tip ? " review" : " fix");
@@ -584,7 +714,9 @@ export function createWorker(
           : "Stopped during " +
             j.stage +
             ". Inspect the PR and worker configuration.";
-      store.fail(record);
+      // Without a tip nothing was pushed, so a fresh submission may reclaim the
+      // inputs. Older grouped jobs keep them unless their work was lost.
+      store.fail(record, !j.tip && (!!record.direct || error instanceof Lost));
     }
   }
   function launch(record: RecordData, resuming = false) {
@@ -672,7 +804,7 @@ export function createWorker(
       const retryCodex = paused && !prior.job.tip;
       prior.job.status = "running";
       if (paused)
-        prior.job.stage = retryCodex ? "Preparing fix" : "Reviewing changes";
+        prior.job.stage = retryCodex ? preparing : "Reviewing changes";
       delete prior.job.pauseId;
       delete prior.job.retryable;
       delete prior.job.error;
@@ -700,29 +832,34 @@ export function createWorker(
     const pr = Number(c.req.query("pr"));
     check(positive(pr), "Invalid PR.");
     const { gh, store } = repository(c.req.query("repo"));
-    const { items, head } = await gh.inbox(pr);
+    const found = await gh.inbox(pr).catch((error) => {
+      if (error instanceof Ineligible) return null;
+      throw error;
+    });
+    // Tabs opened before "eligible" existed still read head and ids.
+    if (!found) return c.json({ eligible: false, head: "", ids: [] });
+    const { items, head } = found;
     return c.json({
       head,
       ids: items.map((i) => i.reply).filter(store.unsent),
     });
   });
-  app.post("/send", bodyLimit({ maxSize: 32768 }), async (c) => {
-    check(
-      c.req.header("Content-Type")?.split(";")[0] === "application/json",
-      "Expected JSON."
-    );
-    const input = await c.req.json().catch(() => null);
-    check(
-      input &&
-        positive(input.pr) &&
-        typeof input.id === "string" &&
-        /^[a-f0-9-]{36}$/.test(input.id),
-      "Invalid request."
-    );
+  type Submission = {
+    repo: string;
+    pr: number;
+    id: string;
+    head?: unknown;
+    message?: unknown;
+    ids?: unknown;
+  };
+  const accepting = new Map<string, ReturnType<typeof accept>>();
+  async function accept(
+    input: Submission
+  ): Promise<{ job: Job; created?: boolean }> {
     const { repo, pr, id, message, ids } = input;
     const { store, gh } = repository(repo);
     const prior = store.byId(pr, id);
-    if (prior) return c.json(prior.job);
+    if (prior) return { job: prior.job };
     check(
       typeof message === "string" &&
         message.length <= 8000 &&
@@ -730,9 +867,10 @@ export function createWorker(
         ids.length <= 1000,
       "Invalid instructions."
     );
-    const { items, head, branch } = await gh.inbox(pr);
-    const acknowledged = store.byId(pr, id);
-    if (acknowledged) return c.json(acknowledged.job);
+    const [{ items, head, branch }, landed] = await Promise.all([
+      gh.inbox(pr),
+      landings(repo, pr),
+    ]);
     const selected = items.filter((i) => store.unsent(i.reply));
     check(
       head === input.head &&
@@ -753,7 +891,7 @@ export function createWorker(
       baseline: store.baseline(pr) ?? head,
       replies: selected.map(({ root, reply }) => ({ root, reply })),
       status: "running",
-      stage: "Preparing fix",
+      stage: preparing,
       comments: [],
     };
     const record = {
@@ -770,24 +908,51 @@ export function createWorker(
       }),
     };
     try {
-      store.insert(record);
+      store.insert(record, landed);
     } catch {
-      const existing = store.byId(pr, id);
-      if (existing) return c.json(existing.job);
       throw new Problem("PR busy or comments already sent. Refresh status.");
     }
     launch(record);
-    return c.json(job, 202);
+    return { job, created: true };
+  }
+  app.post("/send", bodyLimit({ maxSize: 32768 }), async (c) => {
+    check(
+      c.req.header("Content-Type")?.split(";")[0] === "application/json",
+      "Expected JSON."
+    );
+    const input = await c.req.json().catch(() => null);
+    check(
+      input &&
+        positive(input.pr) &&
+        typeof input.id === "string" &&
+        /^[a-f0-9-]{36}$/.test(input.id),
+      "Invalid request."
+    );
+    // A retry can arrive while the first request is still being checked. Both get
+    // the same answer, so a refusal means that ID was never taken.
+    const key = [input.repo, input.pr, input.id].join();
+    let answer = accepting.get(key);
+    if (!answer) {
+      answer = accept(input).finally(() => accepting.delete(key));
+      accepting.set(key, answer);
+    }
+    const { job, created } = await answer;
+    return c.json(job, created ? 202 : 200);
   });
   app.get("/preflight", async (c) => {
     const pr = Number(c.req.query("pr"));
     check(positive(pr), "Invalid PR.");
-    const { store, gh } = repository(c.req.query("repo"));
-    const { head, commits, suggested } = await gh.inspect(
+    const repo = c.req.query("repo") ?? "";
+    const { head, commits, suggested } = await repository(repo).gh.inspect(
       pr,
       (c.req.query("roots") ?? "").split(",").map(Number)
     );
-    return c.json({ head, commits, suggested, baseline: store.baseline(pr) });
+    return c.json({
+      head,
+      commits,
+      suggested,
+      baseline: reviewed(repo, pr, commits),
+    });
   });
   app.post(
     "/jobs",
@@ -828,11 +993,14 @@ export function createWorker(
         return c.json(prior.job);
       }
       check(input.pauseId === undefined, "Unknown paused group.");
-      const info = await gh.inspect(pr, rootsOf(replies));
+      const [info, landed] = await Promise.all([
+        gh.inspect(pr, rootsOf(replies)),
+        landings(repo, pr),
+      ]);
       check(
         head === info.head &&
           info.commits.includes(baseline) &&
-          baseline === (store.baseline(pr) ?? baseline),
+          baseline === (reviewed(repo, pr, info.commits) ?? baseline),
         "Head or baseline changed. Reload the review."
       );
       for (const r of replies) {
@@ -861,7 +1029,7 @@ export function createWorker(
       const job: Job = {
         ...data,
         id: crypto.randomUUID(),
-        stage: "Preparing fix",
+        stage: preparing,
         status: "running",
         comments: [],
       };
@@ -879,7 +1047,7 @@ export function createWorker(
       const concurrent = store.previous(data);
       if (concurrent) return c.json(concurrent.job);
       try {
-        store.insert(record);
+        store.insert(record, landed);
       } catch {
         throw new Problem(
           "PR busy or reply already submitted. Refresh status."

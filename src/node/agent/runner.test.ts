@@ -156,6 +156,18 @@ test("isolated git fixture proves incremental ranges, rejected stale pushes, no-
     expect(b.patch).not.toContain("-one");
     await expect(stale.push()).rejects.toThrow("git push failed");
     expect(head()).toBe(b.tip);
+
+    // A rebase leaves the reviewed commit out of the fetch: use the head.
+    const tree = git("rev-parse", first + "^{tree}").trim();
+    const rebased = git("commit-tree", tree, "-m", "rebased").trim();
+    git("update-ref", "refs/heads/fix+one", rebased);
+    const c = await run(b.tip, "one", "five");
+    await c.push();
+    expect(c.baseline).toBe(rebased);
+    expect(c.patch).toBe(git("diff", rebased, c.tip));
+    expect((await run(rebased, "five", "six")).baseline).toBe(rebased);
+    // Any other git failure still stops the run.
+    await expect(run(tree, "five", "six")).rejects.toThrow("merge-base failed");
   } finally {
     await Promise.all(cleanups.map((cleanup) => cleanup()));
     await rm(dir, { recursive: true, force: true });

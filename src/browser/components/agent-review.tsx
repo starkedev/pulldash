@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useRef,
@@ -36,23 +37,68 @@ export function withCachedPatches(previous: Job[], summary: Job[]) {
   return summary.map((j) => ({ ...j, patch: patches.get(j.id) }));
 }
 
-export function agentLabel(jobs: Job[], id: number) {
-  for (const job of jobs) {
-    const comment = job.comments.find((c) => c.id === id);
-    if (comment) {
-      const role =
-        comment.role ??
-        (comment.provider === "Claude"
-          ? "review"
-          : comment.provider === "Codex"
-            ? "fix"
-            : undefined);
-      if (role)
-        return comment.provider + (role === "review" ? " · Review" : " · Fix");
+const noLabels: ReadonlyMap<number, string> = new Map();
+// Returns the previous map when nothing changed, so a poll does not re-render badges.
+export function agentLabels(jobs: Job[], previous = noLabels) {
+  const labels = new Map<number, string>();
+  for (const { comments } of jobs)
+    for (const { id, provider, role } of comments) {
+      const fix = role ? role === "fix" : provider === "Codex";
+      if (labels.has(id) || (!role && provider === "agy")) continue;
+      labels.set(id, provider + (fix ? " · Fix" : " · Review"));
     }
-  }
+  const same =
+    labels.size === previous.size &&
+    [...labels].every(([id, label]) => previous.get(id) === label);
+  return same ? previous : labels;
 }
 
+type Draft = {
+  message: string;
+  id?: string;
+  head?: string;
+  ids?: number[];
+  // Instructions of stopped groups, until it is clear whether they were used.
+  held?: { id: string; message: string }[];
+};
+// Frees the form once its group stops, and puts instructions back if no fix came
+// of them. Never replaces text the user has typed since.
+export function settleDraft(draft: Draft, jobs: Job[]): Draft {
+  const receipt = jobs.find((j) => j.id === draft.id);
+  let next = draft;
+  if (receipt && receipt.status !== "running") {
+    const { message } = draft;
+    const held = [...(draft.held ?? []), { id: receipt.id, message }];
+    next = { message: "", held: held.filter((h) => h.message) };
+  }
+  for (const entry of [...(next.held ?? [])].reverse()) {
+    const job = jobs.find((j) => j.id === entry.id);
+    if (!job || job.status === "running") continue;
+    const superseded = job !== jobs[0];
+    const unused =
+      job.status === "failed"
+        ? !job.retryable
+        : job.status === "paused" && superseded && !job.tip;
+    // The worker still has to say whether an older group came to anything.
+    const undecided =
+      job.tip === job.head
+        ? !job.comments.length
+        : ["Preparing fix", "Checking push"].includes(job.stage);
+    if (!unused && job.status !== "done" && (!superseded || undecided))
+      continue;
+    if (unused && (next.id || next.message)) continue;
+    next = {
+      ...next,
+      message: unused ? entry.message : next.message,
+      held: next.held?.filter((h) => h !== entry),
+    };
+  }
+  return next;
+}
+
+// The worker answered that it did not take this request. Any other failure
+// leaves the outcome unknown.
+class Rejected extends Error {}
 async function request<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch("/api/agent/" + path, {
     ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
@@ -64,15 +110,19 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
     cache: "no-store",
     signal: AbortSignal.timeout(30000),
   });
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error || "Agent request failed");
-  return result;
+  if (response.ok) return response.json();
+  const { error = "Agent request failed" } = await response
+    .json()
+    .catch(() => ({}));
+  throw [409, 413].includes(response.status)
+    ? new Rejected(error)
+    : new Error(error);
 }
 
-const AgentContext = createContext<{
-  jobs: Job[];
-  bar: ReactNode;
-}>({ jobs: [], bar: null });
+// Separate contexts: every mounted comment reads the labels, only the footer
+// changes while typing or polling.
+const LabelsContext = createContext(noLabels);
+const BarContext = createContext<ReactNode>(null);
 export function ResumeGroup({
   job,
   busy,
@@ -86,12 +136,12 @@ export function ResumeGroup({
 }) {
   const paused = job.status === "paused" && job.pauseId;
   if (!paused && !(job.status === "failed" && job.retryable)) return null;
-  // A pushed fix makes the mounted diff stale. The reviewer can still check the
-  // saved patch because the server verifies its tip again before resuming.
+  // A pushed fix makes the mounted diff stale. Resuming is still safe because the
+  // server checks the branch against the saved tip first.
   return (
     <button
       className={button}
-      disabled={busy || (stale && !(paused && job.tip))}
+      disabled={busy || (stale && !job.tip)}
       onClick={onResume}
     >
       {paused ? (job.tip ? "Resume review" : "Retry fix") : "Resume group"}
@@ -100,10 +150,10 @@ export function ResumeGroup({
 }
 
 export function AgentBar() {
-  return useContext(AgentContext).bar;
+  return useContext(BarContext);
 }
 export function AgentBadge({ id }: { id: number }) {
-  const label = agentLabel(useContext(AgentContext).jobs, id);
+  const label = useContext(LabelsContext).get(id);
   return label ? (
     <span className="rounded bg-muted px-1.5 text-xs font-medium">{label}</span>
   ) : null;
@@ -115,6 +165,7 @@ export function AgentReview({ children }: { children: ReactNode }) {
   const user = useCurrentUser()?.login;
   const canWrite = useCanWrite();
   const repo = owner + "/" + name;
+  const open = usePRReviewSelector((s) => s.pr.state === "open");
   const mountedHead = usePRReviewSelector((s) => s.pr.head.sha);
   const comments = usePRReviewSelector((s) => s.comments);
   const timeline = usePRReviewSelector((s) => s.timeline);
@@ -143,8 +194,8 @@ export function AgentReview({ children }: { children: ReactNode }) {
       comments={comments}
       timeline={timeline}
       threads={threads}
-      key={scope}
       scope={scope}
+      open={open}
       enabled={!!(configured === repo && canWrite && user)}
       repo={repo}
       pr={pr}
@@ -159,27 +210,59 @@ export function AgentReview({ children }: { children: ReactNode }) {
   );
 }
 
-export function AgentSession({
-  mountedHead,
-  comments,
-  timeline,
-  threads,
-  children,
-  scope,
-  enabled,
-  repo,
-  pr,
-}: {
+type Session = {
   mountedHead: string;
   comments?: unknown;
   timeline?: unknown;
   threads?: unknown;
-  children: ReactNode;
   scope: string;
   enabled: boolean;
+  open: boolean;
   repo: string;
   pr: number;
-}) {
+};
+export function AgentSession({
+  children,
+  ...session
+}: Session & { children: ReactNode }) {
+  const { scope, enabled } = session;
+  const [published, setPublished] = useState({ scope, labels: noLabels });
+  const publish = useCallback(
+    (jobs: Job[]) =>
+      setPublished((old) => {
+        const current = old.scope === scope;
+        const labels = agentLabels(jobs, current ? old.labels : noLabels);
+        return current && labels === old.labels ? old : { scope, labels };
+      }),
+    [scope]
+  );
+  // The key discards everything held for another account or PR, including
+  // responses still on their way, without remounting the page in children.
+  const bar = enabled && (
+    <AgentFooter key={scope} {...session} onJobs={publish} />
+  );
+  return (
+    <BarContext.Provider value={bar}>
+      <LabelsContext.Provider
+        value={published.scope === scope ? published.labels : noLabels}
+      >
+        {children}
+      </LabelsContext.Provider>
+    </BarContext.Provider>
+  );
+}
+
+function AgentFooter({
+  mountedHead,
+  comments,
+  timeline,
+  threads,
+  scope,
+  open,
+  repo,
+  pr,
+  onJobs,
+}: Session & { onJobs: (jobs: Job[]) => void }) {
   const query = new URLSearchParams({ repo, pr: String(pr) }).toString();
   const [jobs, setJobs] = useState<Job[]>([]);
   const [inbox, setInbox] = useState<Inbox>();
@@ -189,15 +272,19 @@ export function AgentSession({
   const [draft, setDraft] = useState(() => restore(scope));
   const sending = useRef(false);
   const running = jobs.some((j) => j.status === "running");
-  const stale = !!inbox && mountedHead !== inbox.head;
-  function save(next: Draft) {
+  const eligible = open && inbox?.eligible !== false;
+  const stale = eligible && !!inbox && mountedHead !== inbox.head;
+  // A request the worker has not accounted for yet. Its payload stays fixed, and
+  // sending it again under the same ID cannot start a second job.
+  const unconfirmed = !!draft.id && !jobs.some((j) => j.id === draft.id);
+  function save(change: Draft) {
+    const next = { held: draft.held, ...change };
     setDraft(next);
     try {
       sessionStorage.setItem(scope, JSON.stringify(next));
     } catch {}
   }
   useEffect(() => {
-    if (!enabled) return;
     let closed = false;
     let timer: number;
     async function sync(summary = false) {
@@ -215,11 +302,12 @@ export function AgentSession({
           timer = window.setTimeout(() => sync(true), 4000);
           return;
         }
-        const next = await request<Inbox>("inbox?" + query);
-        if (!closed) {
+        if (open) {
+          const next = await request<Inbox>("inbox?" + query);
+          if (closed) return;
           setInbox(next);
-          setError((old) => (old.startsWith("Refresh failed") ? "" : old));
         }
+        setError((old) => (old.startsWith("Refresh failed") ? "" : old));
       } catch (e) {
         if (!closed) {
           setError("Refresh failed. " + String(e));
@@ -229,46 +317,47 @@ export function AgentSession({
     }
     const delay = window.setTimeout(() => sync(), 300);
     const focus = () => setRefresh((n) => n + 1);
-    window.addEventListener("focus", focus);
+    if (open) window.addEventListener("focus", focus);
     return () => {
       closed = true;
       window.clearTimeout(delay);
       window.clearTimeout(timer);
       window.removeEventListener("focus", focus);
     };
-  }, [enabled, query, refresh, comments, threads, timeline]);
+  }, [open, query, refresh, comments, threads, timeline]);
+  useEffect(() => onJobs(jobs), [jobs, onJobs]);
   useEffect(() => {
-    const receipt = jobs.find((j) => j.id === draft.id);
-    if (
-      receipt &&
-      (receipt.tip || receipt.status === "failed" || receipt.status === "done")
-    ) {
-      save({
-        message:
-          receipt.status === "failed" && !receipt.tip ? draft.message : "",
-      });
-      setError("");
-    }
+    const next = settleDraft(draft, jobs);
+    if (next === draft) return;
+    save(next);
+    if (next.id !== draft.id) setError("");
   }, [jobs, draft.id]);
   async function send(resume?: Job) {
-    if (sending.current || (!resume && !inbox)) return;
+    if (sending.current || (!resume && !inbox && !draft.id)) return;
     sending.current = true;
     setBusy(true);
     setError("");
+    const { held, ...typed } = draft;
+    const submission = {
+      head: inbox?.head,
+      ids: inbox?.ids,
+      ...typed,
+      id: draft.id ?? crypto.randomUUID(),
+    };
     try {
-      const id = draft.id ?? crypto.randomUUID();
-      if (!resume) save({ ...draft, id });
+      if (!resume) save(submission);
       const job = await request<Job>(
         resume ? "resume" : "send",
         resume
           ? { repo, pr, id: resume.id, pauseId: resume.pauseId }
-          : { repo, pr, id, ...inbox, message: draft.message }
+          : { repo, pr, ...submission }
       );
       setJobs((old) => [job, ...old.filter((j) => j.id !== job.id)]);
       if (!resume) {
         setInbox(undefined);
       }
     } catch (e) {
+      if (!resume && e instanceof Rejected) save({ message: draft.message });
       setError(String(e));
     } finally {
       sending.current = false;
@@ -277,13 +366,14 @@ export function AgentSession({
     }
   }
   const latest = jobs[0];
-  const bar = enabled && (
+  if (!eligible && !latest) return null;
+  return (
     <div className="shrink-0 border-t bg-background px-3 py-2 text-sm max-h-[35vh] overflow-auto">
       <div
         role="status"
         className="flex flex-wrap items-center gap-2 text-xs mb-1"
       >
-        {inbox && (
+        {eligible && inbox && (
           <span>
             {inbox.ids.length} new comment{inbox.ids.length === 1 ? "" : "s"}
           </span>
@@ -292,12 +382,14 @@ export function AgentSession({
           <>
             {" "}
             • T3 {latest.status} · {latest.stage} {latest.error}
-            <ResumeGroup
-              job={latest}
-              busy={busy || running}
-              stale={stale}
-              onResume={() => send(latest)}
-            />
+            {eligible && (
+              <ResumeGroup
+                job={latest}
+                busy={busy || running}
+                stale={stale}
+                onResume={() => send(latest)}
+              />
+            )}
             {latest.result && (
               <details>
                 <summary>T3 response</summary>
@@ -319,25 +411,27 @@ export function AgentSession({
           {error}
         </div>
       )}
-      <SendForm
-        message={draft.message}
-        count={inbox?.ids.length ?? 0}
-        disabled={!inbox || busy || running || stale}
-        busy={busy}
-        locked={!!draft.id && jobs.some((j) => j.id === draft.id)}
-        onChange={(message) => save({ message })}
-        onSubmit={() => send()}
-      />
+      {eligible && unconfirmed && !busy && (inbox || error) && (
+        <div className="text-xs">
+          T3 has not confirmed your last request. Send it again to check. It
+          will not run twice.
+        </div>
+      )}
+      {eligible && (
+        <SendForm
+          message={draft.message}
+          count={inbox?.ids.length ?? 0}
+          disabled={!unconfirmed && (!!draft.id || !inbox || running || stale)}
+          busy={busy}
+          locked={!!draft.id}
+          onChange={(message) => save({ message })}
+          onSubmit={() => send()}
+        />
+      )}
     </div>
   );
-  return (
-    <AgentContext.Provider value={{ jobs, bar }}>
-      {children}
-    </AgentContext.Provider>
-  );
 }
-type Inbox = { ids: number[]; head: string };
-type Draft = { message: string; id?: string };
+type Inbox = { ids: number[]; head: string; eligible?: boolean };
 function restore(scope: string): Draft {
   try {
     const data = JSON.parse(sessionStorage.getItem(scope) ?? "null");
@@ -386,7 +480,7 @@ export function SendForm({
           button +
           " bg-primary text-primary-foreground hover:bg-primary/90 py-2"
         }
-        disabled={locked || disabled || (!count && !message.trim())}
+        disabled={busy || disabled || (!locked && !count && !message.trim())}
       >
         {busy ? "Sending…" : "Send to T3"}
       </button>
