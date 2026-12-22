@@ -585,9 +585,8 @@ body {
   background: transparent;
   color: inherit;
   overflow-x: auto;
-  /* The bridge script switches this to auto once content is taller than the
-     frame's height cap. Below the cap the frame fits its content, and
-     measuring misses body margins, so auto would show a stray scrollbar. */
+  /* Only scroll when the frame hits its cap or resizing grows the content.
+     Otherwise unmeasured body margins could show a stray scrollbar. */
   overflow-y: hidden;
 }
 #__pulldash_preview_root__ {
@@ -609,6 +608,7 @@ function buildBridgeScript(frameId: string): string {
   var frameId = ${safeFrameId};
   var maxHeight = ${HTML_PREVIEW_MAX_HEIGHT};
   var lastHeight = -1;
+  var lastViewport = -1;
   var lastOverflow = "";
 
   function measureHeight() {
@@ -630,14 +630,20 @@ function buildBridgeScript(frameId: string): string {
 
   function postHeight() {
     var h = measureHeight();
-    // Past the cap the frame stops growing: let the reader scroll inside it.
+    var viewport = window.innerHeight;
+    // A 100vh child plus padding outgrows every height we request. If the
+    // parent applied our last request and the excess is unchanged, scroll
+    // inside the frame until the content changes independently.
+    var followsFrame = viewport === lastHeight && h > viewport &&
+      h - viewport === lastHeight - lastViewport;
     // Set only on change, since the style write is itself a body mutation.
-    var overflow = h > maxHeight ? "auto" : "hidden";
+    var overflow = h > maxHeight || followsFrame ? "auto" : "hidden";
     if (document.body && overflow !== lastOverflow) {
       lastOverflow = overflow;
       document.body.style.overflowY = overflow;
     }
-    if (h > 0 && h !== lastHeight) {
+    if (!followsFrame && h > 0 && h !== lastHeight) {
+      lastViewport = viewport;
       lastHeight = h;
       window.parent.postMessage({ type: ${resizeEvent}, frameId: frameId, height: h }, "*");
     }

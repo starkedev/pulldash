@@ -731,19 +731,43 @@ export function parseHtmlToNodes(
 
 function parseNodeList(
   nodes: NodeListOf<ChildNode>,
-  allowHtmlPreview: boolean
+  allowHtmlPreview: boolean,
+  result: HtmlNode[] = []
 ): HtmlNode[] {
-  const result: HtmlNode[] = [];
   nodes.forEach((node) => {
+    if (node.nodeType === 1) {
+      const tag = (node as Element).tagName.toLowerCase();
+      if (discardSubtree.has(tag)) return;
+      // GitHub wraps tables, math and pictures in custom elements. Keep
+      // processing their children without rendering the wrapper or its attributes.
+      if (!commentTags.has(tag)) {
+        parseNodeList(node.childNodes, allowHtmlPreview, result);
+        return;
+      }
+    }
     const parsed = parseNode(node, allowHtmlPreview);
     if (parsed) result.push(parsed);
   });
   return result;
 }
 
-// Keep GitHub-rendered comments within the same tag set as raw Markdown.
+const discardSubtree = new Set([
+  "script",
+  "style",
+  "svg",
+  "math",
+  "iframe",
+  "object",
+  "embed",
+  "template",
+  "noscript",
+  "textarea",
+  "title",
+]);
+
 const commentTags = new Set([
   ...defaultSchema.tagNames!,
+  "mark",
   "video",
   "audio",
   "track",
@@ -760,7 +784,6 @@ function parseNode(node: Node, allowHtmlPreview: boolean): HtmlNode | null {
   if (node.nodeType === 1) {
     const el = node as Element;
     const tag = el.tagName.toLowerCase();
-    if (!commentTags.has(tag)) return null;
 
     if (allowHtmlPreview) {
       const preview = getPreviewFromElement(el);
@@ -910,6 +933,8 @@ function renderNode(
         // Convert class to className
         if (attrName === "class") {
           safeAttributes.className = attrValue;
+        } else if (attrName === "srcset") {
+          safeAttributes.srcSet = attrValue;
         } else if (attrName === "for") {
           safeAttributes.htmlFor = attrValue;
         } else if (attrName === "style") {

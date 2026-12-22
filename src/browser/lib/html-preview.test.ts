@@ -310,9 +310,14 @@ function runBridge(contentHeight: number, elements: FakeElement[] = []) {
     offsetHeight: contentHeight,
     getBoundingClientRect: () => ({ height: contentHeight }),
   };
+  let onResize = () => {};
   const window = {
+    innerHeight: 180,
     parent,
-    addEventListener: (type: string) => windowEvents.push(type),
+    addEventListener(type: string, listener: () => void) {
+      windowEvents.push(type);
+      if (type === "resize") onResize = listener;
+    },
   };
   const document = {
     body,
@@ -356,6 +361,11 @@ function runBridge(contentHeight: number, elements: FakeElement[] = []) {
   return {
     attrs,
     body,
+    resize(viewport: number, height: number) {
+      window.innerHeight = viewport;
+      body.scrollHeight = body.offsetHeight = contentHeight = height;
+      onResize();
+    },
     mutate: (records: unknown[]) => onMutation(records),
     posted,
     channel,
@@ -365,7 +375,27 @@ function runBridge(contentHeight: number, elements: FakeElement[] = []) {
   };
 }
 
-test("a preview scrolls inside the frame only once it is taller than the height cap", () => {
+test("a 100vh preview stops growing with its frame but still responds to content changes", () => {
+  const { resize, body, posted } = runBridge(212);
+  const heights = () =>
+    posted
+      .filter(({ data }) => data.type === HTML_PREVIEW_RESIZE_EVENT)
+      .map(({ data }) => data);
+  expect(heights()).toHaveLength(1);
+  // The parent honored the request. The same 32px padding now overflows again.
+  resize(212, 244);
+  resize(212, 244);
+  expect(heights()).toHaveLength(1);
+  expect(body.style.overflowY).toBe("auto");
+  resize(212, 540);
+  expect(heights().at(-1)).toMatchObject({ height: 540 });
+  resize(540, 540);
+  expect(body.style.overflowY).toBe("hidden");
+  resize(540, 120);
+  expect(heights().at(-1)).toMatchObject({ height: 120 });
+});
+
+test("a preview scrolls inside the frame once it is taller than the height cap", () => {
   expect(runBridge(300).body.style.overflowY).toBe("hidden");
   expect(runBridge(HTML_PREVIEW_MAX_HEIGHT + 1).body.style.overflowY).toBe(
     "auto"
