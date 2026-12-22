@@ -6,13 +6,8 @@ import { createHash, createHmac, timingSafeEqual } from "crypto";
 import { open, readFile } from "fs/promises";
 import { Hono } from "hono";
 import { isOrgSlug } from "./allowed-orgs";
-import {
-  isMediaId,
-  isRepoName,
-  parsePrNumber,
-  parseRepoSlug,
-} from "./media-id";
-import { MediaError, type MediaStore } from "./media-store";
+import { isRepoName, parsePrNumber, parseRepoSlug } from "./media-id";
+import { MediaError, type BlobHandle, type MediaStore } from "./media-store";
 
 const MULTIPART_OVERHEAD_BYTES = 64 * 1024;
 const MAX_WEBHOOK_BYTES = 2 * 1024 * 1024;
@@ -170,7 +165,7 @@ export function createMediaRoutes(
 ): Hono {
   const routes = new Hono();
 
-  // Cleanup that can't establish which blobs are still in use reports why
+  // Log server-side failures; a MediaError says what to repair
   routes.onError((err, c) => {
     console.error("Media request failed:", err);
     if (err instanceof MediaError) {
@@ -251,10 +246,10 @@ export function createMediaRoutes(
 
       return c.json(stored, 201);
     } catch (err) {
-      if (err instanceof MediaError) {
+      if (err instanceof MediaError && err.status !== 500) {
         return c.json({ error: err.message }, err.status);
       }
-      return c.json({ error: "Failed to store media" }, 500);
+      throw err;
     }
   });
 
@@ -349,14 +344,20 @@ export function createMediaRoutes(
     return c.json({ ok: true, ...result });
   });
 
-  // Serve stored media blob by validated content-addressed ID
-  routes.get("/:id", async (c) => {
-    const id = c.req.param("id");
-    if (!isMediaId(id)) {
-      return c.json({ error: "Invalid media id" }, 400);
+  // Serve a PR's media. IDs are visible in PR bodies, so knowing one is not
+  // enough: that PR's own record must list it. Every refusal is the same 404,
+  // decided before any range or cache header is looked at.
+  routes.get("/pr/:owner/:repo/:number/:id", async (c) => {
+    const { owner, repo, number, id } = c.req.param();
+    const pr = parsePrNumber(number);
+    let handle: BlobHandle | null = null;
+    if (pr !== null && isOwnerAllowed(owner, allowedOrgs)) {
+      try {
+        handle = await store.readPrBlob(owner, repo, pr, id);
+      } catch (err) {
+        console.error("Cannot serve PR media:", err);
+      }
     }
-
-    const handle = await store.readBlob(id);
     if (!handle) {
       return c.json({ error: "Media not found" }, 404);
     }

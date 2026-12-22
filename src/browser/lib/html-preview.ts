@@ -46,8 +46,7 @@ export const HTML_PREVIEW_MIN_HEIGHT = 48;
 export const HTML_PREVIEW_MAX_HEIGHT = 4000;
 export const HTML_PREVIEW_RESIZE_EVENT =
   "pulldash:html-preview:resize" as const;
-export const HTML_PREVIEW_THEME_EVENT = "pulldash:html-preview:theme" as const;
-/** Sent by a new preview document, with the MessagePort it takes media on. */
+/** Sent by a new preview document, with the MessagePort it listens on. */
 export const HTML_PREVIEW_READY_EVENT = "pulldash:html-preview:ready" as const;
 
 const PREVIEW_LANGS = new Set<string>(["html-preview", "pr-html"]);
@@ -506,18 +505,23 @@ export function rewriteMediaRefs(html: string): string {
 
 /**
  * What to put in place of each placeholder, for the referenced `ids` that have
- * settled. Failed images get a label; for video, the header badge says why.
+ * settled. Media is looked up under `mediaPath`, the viewed PR's own URL
+ * prefix; without one, none is available. Failed images get a label; for video,
+ * the header badge says why.
  */
 export function previewMediaItems(
   ids: string[],
+  mediaPath: string | null | undefined,
   media: PreviewMediaState,
   unavailableLabel?: string
 ): PreviewMediaItem[] {
   return ids.flatMap((id) => {
     const placeholder = pendingMediaSrc(id);
-    const blob = media.resolved.get(id);
-    if (blob) return { placeholder, media: blob };
-    if (!media.failed.has(id)) return [];
+    if (mediaPath) {
+      const blob = media.resolved.get(mediaPath + id);
+      if (blob) return { placeholder, media: blob };
+      if (!media.failed.has(mediaPath + id)) return [];
+    }
     return {
       placeholder,
       media: isVideoMediaId(id)
@@ -598,7 +602,6 @@ img, svg, canvas, video {
 function buildBridgeScript(frameId: string): string {
   const safeFrameId = JSON.stringify(frameId);
   const resizeEvent = JSON.stringify(HTML_PREVIEW_RESIZE_EVENT);
-  const themeEvent = JSON.stringify(HTML_PREVIEW_THEME_EVENT);
   const readyEvent = JSON.stringify(HTML_PREVIEW_READY_EVENT);
 
   return `<script data-pulldash-bridge>
@@ -703,18 +706,14 @@ function buildBridgeScript(frameId: string): string {
     });
   }
 
-  window.addEventListener("message", function (event) {
-    // Only Pulldash (the parent) sets the theme, not other frames or the page.
-    if (!event || event.source !== window.parent) return;
-    var data = event.data;
-    if (!data || data.type !== ${themeEvent} || data.frameId !== frameId) return;
-    var theme = data.theme === "light" ? "light" : "dark";
+  function applyTheme(theme) {
+    if (theme !== "light" && theme !== "dark") return;
     var el = document.documentElement;
     el.setAttribute("data-theme", theme);
     el.classList.toggle("dark", theme === "dark");
     el.classList.toggle("light", theme === "light");
     postHeight();
-  });
+  }
 
   if (typeof ResizeObserver !== "undefined") {
     var ro = new ResizeObserver(function () {
@@ -747,15 +746,28 @@ function buildBridgeScript(frameId: string): string {
   requestAnimationFrame(postHeight);
   postHeight();
 
-  // Last, so media is only sent once everything above is in place. Only the
-  // parent gets the other end of this channel, so only it can send media.
+  // Last, so messages only come once everything above is in place. Only the
+  // parent gets the other end of this channel, so only it can send any.
   var channel = new MessageChannel();
   channel.port1.onmessage = function (event) {
-    receiveMedia(event.data);
+    if (!event.data) return;
+    applyTheme(event.data.theme);
+    receiveMedia(event.data.media);
   };
   window.parent.postMessage({ type: ${readyEvent}, frameId: frameId }, "*", [channel.port2]);
 })();
 </script>`;
+}
+
+/**
+ * An unguessable ID for one preview document. It is only written into that
+ * document, so another page in the frame can't answer in its name, unless the
+ * document's own script passes the ID on.
+ */
+export function createPreviewFrameId(): string {
+  return Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) =>
+    n.toString(36)
+  ).join("-");
 }
 
 /**

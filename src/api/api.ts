@@ -129,6 +129,8 @@ export function createApi(options?: CreateApiOptions) {
   if (mediaStore) {
     app.route("/media", createMediaRoutes(mediaStore, allowedOrgs));
   }
+  // Anything else here is a 404, not the app page the server falls back to
+  app.all("/media/*", (c) => c.json({ error: "Media not found" }, 404));
 
   return app;
 }

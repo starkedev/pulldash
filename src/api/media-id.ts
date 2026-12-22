@@ -65,6 +65,21 @@ export function isRepoName(value: unknown): value is string {
   );
 }
 
+/**
+ * URL prefix a PR's media is served under; append a media ID. Null when the
+ * coordinates aren't valid.
+ */
+export function prMediaPath(
+  owner: string,
+  repo: string,
+  pr: number
+): string | null {
+  if (!isOrgSlug(owner) || !isRepoName(repo) || parsePrNumber(pr) === null) {
+    return null;
+  }
+  return `/api/media/pr/${owner}/${repo}/${pr}/`;
+}
+
 export function parseRepoSlug(
   value: unknown
 ): { owner: string; repo: string } | null {

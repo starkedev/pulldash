@@ -8,12 +8,12 @@ import {
   parsePreviewTitleFromMeta,
   buildHtmlPreviewSrcDoc,
   clampPreviewHeight,
+  createPreviewFrameId,
   HTML_PREVIEW_SANDBOX,
   HTML_PREVIEW_CSP,
   HTML_PREVIEW_MIN_HEIGHT,
   HTML_PREVIEW_MAX_HEIGHT,
   HTML_PREVIEW_RESIZE_EVENT,
-  HTML_PREVIEW_THEME_EVENT,
   HTML_PREVIEW_READY_EVENT,
 } from "./html-preview";
 
@@ -218,7 +218,7 @@ test("buildHtmlPreviewSrcDoc wraps HTML fragments with CSP, theme attributes, an
     "<div id=\"__pulldash_preview_root__\"><style>.hi{color:red}</style><div class='hi'>Hi</div></div>"
   );
   expect(doc).toContain(HTML_PREVIEW_RESIZE_EVENT);
-  expect(doc).toContain(HTML_PREVIEW_THEME_EVENT);
+  expect(doc).toContain(HTML_PREVIEW_READY_EVENT);
   expect(doc).toContain('"frame-1"');
 });
 
@@ -302,7 +302,7 @@ function runBridge(contentHeight: number, elements: FakeElement[] = []) {
   };
   const revoked: string[] = [];
   let urls = 0;
-  let onMessage: (event: unknown) => void = () => {};
+  const windowEvents: string[] = [];
   const attrs: Record<string, string> = {};
   const body = {
     style: {} as Record<string, string>,
@@ -312,9 +312,7 @@ function runBridge(contentHeight: number, elements: FakeElement[] = []) {
   };
   const window = {
     parent,
-    addEventListener(type: string, fn: (event: unknown) => void) {
-      if (type === "message") onMessage = fn;
-    },
+    addEventListener: (type: string) => windowEvents.push(type),
   };
   const document = {
     body,
@@ -356,15 +354,14 @@ function runBridge(contentHeight: number, elements: FakeElement[] = []) {
     }
   );
   return {
-    parent,
     attrs,
     body,
-    sendMessage: (e: unknown) => onMessage(e),
     mutate: (records: unknown[]) => onMutation(records),
     posted,
     channel,
     revoked,
-    sendMedia: (data: unknown) => channel.port1.onmessage({ data }),
+    windowEvents,
+    sendMessage: (data: unknown) => channel.port1.onmessage({ data }),
   };
 }
 
@@ -375,13 +372,15 @@ test("a preview scrolls inside the frame only once it is taller than the height 
   );
 });
 
-test("the srcDoc theme listener applies themes only from the parent window", () => {
-  const { parent, attrs, sendMessage } = runBridge(300);
-  const data = { type: HTML_PREVIEW_THEME_EVENT, frameId: "f", theme: "light" };
-  sendMessage({ source: { postMessage() {} }, data });
+test("the preview takes its theme only from the port it gave its parent", () => {
+  const { attrs, windowEvents, sendMessage } = runBridge(300);
+  expect(windowEvents).not.toContain("message");
+  sendMessage(null);
+  sendMessage({ theme: "red" });
   expect(attrs["data-theme"]).toBeUndefined();
-  sendMessage({ source: parent, data });
+  sendMessage({ theme: "light" });
   expect(attrs["data-theme"]).toBe("light");
+  expect(createPreviewFrameId()).not.toBe(createPreviewFrameId());
 });
 
 test("extractHtmlPreviewSegments resolves a reference link defined after a preview block", () => {
@@ -466,14 +465,16 @@ test("previewMediaItems covers only referenced media that has settled, with a la
   );
   expect(rewriteMediaRefs(ref(img))).not.toContain("pulldash-media://");
 
+  const path = "/api/media/pr/acme/app/1/";
   const items = previewMediaItems(
     [img, goneImg, goneVid, loading],
+    path,
     {
       resolved: new Map([
-        [img, blob],
-        [unreferenced, new Blob()],
+        [path + img, blob],
+        [path + unreferenced, new Blob()],
       ]),
-      failed: new Set([goneImg, goneVid]),
+      failed: new Set([path + goneImg, path + goneVid]),
     },
     "Media cleaned up after merge"
   );
@@ -521,15 +522,14 @@ test("settled media is swapped into the live document, touching only elements st
     textContent: `.a{background:url(${pending("1")})}`,
   };
   const bridge = runBridge(300, [first, second, cleanedUp, source, style]);
-  const { sendMedia, posted, channel } = bridge;
+  const { posted, channel } = bridge;
+  const sendMedia = (media: unknown) => bridge.sendMessage({ media });
 
-  // Only the parent is given the port that media comes in on, and a message to
-  // the window can't deliver any
+  // Only the parent is given the port that media comes in on
   const ready = posted.filter((p) => p.data.type === HTML_PREVIEW_READY_EVENT);
   expect(ready).toHaveLength(1);
   expect(ready[0].ports).toEqual([channel.port2]);
   const image = { placeholder: pending("1"), media: new Blob(["png"]) };
-  bridge.sendMessage({ source: bridge.parent, data: [image] });
 
   // Malformed messages are ignored
   for (const bad of [

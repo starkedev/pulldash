@@ -31,6 +31,7 @@ import {
   isRepoName,
   MEDIA_CONTENT_TYPES,
   parsePrNumber,
+  prMediaPath,
   type MediaExt,
 } from "./media-id";
 
@@ -273,6 +274,8 @@ function isEnoent(err: unknown): boolean {
   );
 }
 
+const TEMP_FILE_RE = /^\.tmp-\d+-[0-9a-f]{16}$/;
+
 function referencedIds(manifests: Iterable<PrMediaManifest>): Set<string> {
   return new Set(Array.from(manifests).flatMap((m) => m.items));
 }
@@ -306,9 +309,26 @@ export class MediaStore {
     }
   }
 
+  /**
+   * Create the store's directories. Blobs without a prs/ directory mean every
+   * PR record was lost: refuse rather than start over with an empty one, which
+   * would make all of them look unreferenced to the next sweeps.
+   */
   private async ensureDirs(): Promise<void> {
     await mkdir(this.blobsDir, { recursive: true });
-    await mkdir(this.prsDir, { recursive: true });
+    try {
+      await stat(this.prsDir);
+    } catch (err) {
+      if (!isEnoent(err)) throw err;
+      if ((await readdir(this.blobsDir)).some(isMediaId)) {
+        throw new MediaError(
+          500,
+          "The media store's prs/ directory is missing but blobs/ has media. " +
+            "Restore prs/, or create it empty to let unrecorded media expire"
+        );
+      }
+      await mkdir(this.prsDir, { recursive: true });
+    }
   }
 
   private blobPath(id: string): string {
@@ -333,6 +353,7 @@ export class MediaStore {
     const dir = targetPath.slice(0, targetPath.lastIndexOf(sep));
     const tmpPath = assertPathWithin(
       dir,
+      // Matches TEMP_FILE_RE, so a sweep can remove it if this is interrupted
       join(dir, `.tmp-${process.pid}-${randomBytes(8).toString("hex")}`)
     );
     try {
@@ -480,7 +501,7 @@ export class MediaStore {
     return {
       id,
       ref: formatMediaRef(id),
-      url: `/api/media/${id}`,
+      url: `${prMediaPath(owner, repo, pr)}${id}`,
       contentType: sniffed.contentType,
       bytes: bytes.byteLength,
       repo: `${owner}/${repo}`,
@@ -489,12 +510,24 @@ export class MediaStore {
   }
 
   /**
-   * Look up a stored media blob by validated ID.
+   * Look up a media blob that the given PR's record lists. Null when the
+   * record, the ID or the blob isn't there; throws when the record can't be
+   * read.
    */
-  async readBlob(id: string): Promise<BlobHandle | null> {
-    if (!isMediaId(id)) return null;
+  async readPrBlob(
+    owner: string,
+    repo: string,
+    pr: number,
+    id: string
+  ): Promise<BlobHandle | null> {
+    if (!prMediaPath(owner, repo, pr)) return null;
     const contentType = getMediaContentType(id);
     if (!contentType) return null;
+
+    const manifest = await this.readManifestFile(
+      this.prManifestPath(owner, repo, pr)
+    );
+    if (!manifest?.items.includes(id)) return null;
 
     const filePath = this.blobPath(id);
     try {
@@ -549,9 +582,9 @@ export class MediaStore {
 
   /**
    * Remove PR manifests older than ttlMs and unlink the blobs only they
-   * referenced, plus blobs older than ttlMs that no manifest references (left
-   * by an upload or cleanup that was interrupted). Deletes nothing, and
-   * throws, when the surviving references can't be established.
+   * referenced, plus what an interrupted upload or cleanup left behind: blobs
+   * no manifest references and temp files, both older than ttlMs. Deletes
+   * nothing, and throws, when the surviving references can't be established.
    */
   async sweepExpired(
     nowMs?: number
@@ -573,13 +606,8 @@ export class MediaStore {
 
     const stillReferenced = referencedIds(surviving.values());
     const unreferenced = referencedIds(expired.values());
-    for (const id of await readdir(this.blobsDir)) {
-      if (!isMediaId(id) || stillReferenced.has(id)) continue;
-      const info = await lstat(this.blobPath(id)).catch((err) => {
-        if (isEnoent(err)) return null;
-        throw err;
-      });
-      if (info?.isFile() && info.mtimeMs < cutoff) unreferenced.add(id);
+    for (const id of await this.staleFiles(this.blobsDir, isMediaId, cutoff)) {
+      unreferenced.add(id);
     }
 
     let deletedManifests = 0;
@@ -591,7 +619,31 @@ export class MediaStore {
       if (stillReferenced.has(id)) continue;
       if (await this.unlinkIfPresent(this.blobPath(id))) deletedBlobs.push(id);
     }
+    for (const dir of [this.blobsDir, this.prsDir]) {
+      const isTemp = (name: string) => TEMP_FILE_RE.test(name);
+      for (const name of await this.staleFiles(dir, isTemp, cutoff)) {
+        await this.unlinkIfPresent(assertPathWithin(dir, join(dir, name)));
+      }
+    }
 
     return { deletedManifests, deletedBlobs };
+  }
+
+  /** Matching regular files (never symlinks) last modified before `cutoff`. */
+  private async staleFiles(
+    dir: string,
+    matches: (name: string) => boolean,
+    cutoff: number
+  ): Promise<string[]> {
+    const stale: string[] = [];
+    for (const name of await readdir(dir)) {
+      if (!matches(name)) continue;
+      const info = await lstat(join(dir, name)).catch((err) => {
+        if (isEnoent(err)) return null;
+        throw err;
+      });
+      if (info?.isFile() && info.mtimeMs < cutoff) stale.push(name);
+    }
+    return stale;
   }
 }
