@@ -116,11 +116,10 @@ type PreviewPort = Pick<MessagePort, "postMessage" | "close">;
  *
  * Everything goes through a port that document handed us, never to the frame's
  * window: the port dies with the document, so a page the frame navigates to
- * gets nothing. One port is taken per document we load, so such a page can't
- * ask for its own either.
+ * gets nothing. The caller only accepts ports that come with the document's
+ * unguessable ID, so such a page can't ask for its own either.
  */
 export function createPreviewFrameChannel() {
-  let expecting = false;
   let port: PreviewPort | null = null;
   let theme: PreviewTheme | undefined;
   let sentTheme: PreviewTheme | undefined;
@@ -137,22 +136,19 @@ export function createPreviewFrameChannel() {
     if (message.theme || message.media) port.postMessage(message);
   };
 
+  const disconnect = () => {
+    port?.close();
+    port = null;
+    sentTheme = undefined;
+    sent = new Set();
+  };
+
   return {
-    /** A new document is loading: drop the previous one, await its port. */
-    expectDocument() {
-      port?.close();
-      port = null;
-      sentTheme = undefined;
-      sent = new Set();
-      expecting = true;
-    },
-    /** The document is ready. Later ports are refused. */
+    /** The document is being replaced: send it nothing more. */
+    disconnect,
+    /** A document is ready, either new or reloaded by its own script. */
     connect(next: PreviewPort) {
-      if (!expecting) {
-        next.close();
-        return;
-      }
-      expecting = false;
+      disconnect();
       port = next;
       flush();
     },

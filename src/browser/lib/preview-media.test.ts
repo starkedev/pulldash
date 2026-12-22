@@ -144,7 +144,6 @@ test("each preview document gets the theme and each item once, whichever side is
   const channel = createPreviewFrameChannel();
 
   // Media first, then the document; then another item
-  channel.expectDocument();
   channel.setTheme("dark");
   channel.setMedia([a]);
   const first = makePort();
@@ -159,21 +158,21 @@ test("each preview document gets the theme and each item once, whichever side is
   ];
   expect(first.received).toEqual(all);
 
-  // A page the frame navigated to asks for the media too: refused
-  const forged = makePort();
-  channel.connect(forged);
-  expect(forged.closed).toBe(true);
-  const c = { placeholder: "c", media: "" };
-  channel.setMedia([a, b, c]);
-  expect(forged.received).toEqual([]);
+  // The preview's own script reloads it: the reloaded document gets everything
+  const reloaded = makePort();
+  channel.connect(reloaded);
+  expect(first.closed).toBe(true);
+  expect(reloaded.received).toEqual([{ theme: "light", media: [a, b] }]);
 
   // An edit loads a new document: the old one gets nothing more, and the new
   // one gets everything already held
-  channel.expectDocument();
-  expect(first.closed).toBe(true);
+  channel.disconnect();
+  expect(reloaded.closed).toBe(true);
+  const c = { placeholder: "c", media: "" };
   channel.setMedia([a, c]);
   const second = makePort();
   channel.connect(second);
   expect(second.received).toEqual([{ theme: "light", media: [a, c] }]);
-  expect(first.received).toEqual([...all, { media: [c] }]);
+  expect(first.received).toEqual(all);
+  expect(reloaded.received).toHaveLength(1);
 });

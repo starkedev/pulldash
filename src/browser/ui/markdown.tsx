@@ -412,14 +412,11 @@ export const HtmlPreviewFrame = memo(function HtmlPreviewFrame({
   }, [html, mediaPath]);
 
   // Layout effects, so these run before the new document can say it is ready,
-  // which it does only once. Collapsing or viewing source unmounts the iframe;
+  // which it does once per load. Collapsing or viewing source unmounts the iframe;
   // showing it again loads a new document.
   const [channel] = useState(createPreviewFrameChannel);
   const frameShown = !collapsed && !showSource;
-  useLayoutEffect(
-    () => channel.expectDocument(),
-    [channel, srcDoc, frameShown]
-  );
+  useLayoutEffect(() => channel.disconnect(), [channel, srcDoc, frameShown]);
   useLayoutEffect(() => channel.setMedia(mediaItems), [channel, mediaItems]);
   useLayoutEffect(
     () => channel.setTheme(effectiveTheme),
