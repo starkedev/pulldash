@@ -308,6 +308,7 @@ function runBridge(contentHeight: number, elements: FakeElement[] = []) {
     style: {} as Record<string, string>,
     scrollHeight: contentHeight,
     offsetHeight: contentHeight,
+    getClientRects: () => [{}],
     getBoundingClientRect: () => ({ height: contentHeight }),
   };
   let onResize = () => {};
@@ -382,6 +383,13 @@ test("a 100vh preview stops growing with its frame but still responds to content
       .filter(({ data }) => data.type === HTML_PREVIEW_RESIZE_EVENT)
       .map(({ data }) => data);
   expect(heights()).toHaveLength(1);
+  // Hidden frames can report just the padding before layout.
+  resize(0, 32);
+  expect(heights()).toHaveLength(1);
+  body.getClientRects = () => [];
+  resize(180, 32);
+  expect(heights()).toHaveLength(1);
+  body.getClientRects = () => [{}];
   // The parent honored the request. The same 32px padding now overflows again.
   resize(212, 244);
   resize(212, 244);

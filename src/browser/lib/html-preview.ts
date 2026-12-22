@@ -614,7 +614,7 @@ function buildBridgeScript(frameId: string): string {
   function measureHeight() {
     var root = document.getElementById("__pulldash_preview_root__");
     var body = document.body;
-    if (!body) return 0;
+    if (!body || !body.getClientRects().length) return 0;
 
     if (root) {
       var style = window.getComputedStyle(body);
@@ -629,8 +629,10 @@ function buildBridgeScript(frameId: string): string {
   }
 
   function postHeight() {
-    var h = measureHeight();
     var viewport = window.innerHeight;
+    if (!viewport) return; // No layout yet, or the frame is hidden.
+    var h = measureHeight();
+    if (!h) return;
     // A 100vh child plus padding outgrows every height we request. If the
     // parent applied our last request and the excess is unchanged, scroll
     // inside the frame until the content changes independently.
@@ -642,7 +644,7 @@ function buildBridgeScript(frameId: string): string {
       lastOverflow = overflow;
       document.body.style.overflowY = overflow;
     }
-    if (!followsFrame && h > 0 && h !== lastHeight) {
+    if (!followsFrame && h !== lastHeight) {
       lastViewport = viewport;
       lastHeight = h;
       window.parent.postMessage({ type: ${resizeEvent}, frameId: frameId, height: h }, "*");
