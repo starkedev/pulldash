@@ -4,6 +4,7 @@ import { Hono } from "hono";
 
 const head = "a".repeat(40);
 const token = "x".repeat(32);
+const origin = "https://api.example.org";
 const path = "/api/v1/repos/starkedev/.loom/pulls/3/";
 const key = "sample-request-001";
 const group = [{ file: "a.ts", line: 1, body: "Check this." }];
@@ -11,7 +12,8 @@ const group = [{ file: "a.ts", line: 1, body: "Check this." }];
 async function run(
   command: string,
   input = "",
-  respond?: (req: Request) => Response
+  respond?: (req: Request) => Response,
+  env?: Record<string, string | undefined>
 ) {
   const calls: { path: string; key: string | undefined; body: unknown }[] = [];
   const out: string[] = [];
@@ -20,7 +22,7 @@ async function run(
   app.all("*", async (c) => {
     const req = c.req.raw;
     const url = new URL(req.url);
-    expect(url.origin).toBe("https://pulldash.tiny.internal");
+    expect(url.origin).toBe(origin);
     expect(req.redirect).toBe("error");
     expect(req.headers.get("Authorization")).toBe("Bearer " + token);
     calls.push({
@@ -35,7 +37,12 @@ async function run(
     });
   });
   const code = await main(command.split(" "), {
-    env: { PULL_TOKEN: token },
+    env: {
+      PULL_TOKEN: token,
+      PULL_ORIGIN: origin,
+      PULL_PUBLIC_ORIGIN: "https://pull.example.org",
+      ...env,
+    },
     stdin: () => new Response(input).body,
     send: async (req) => app.fetch(req),
     out: (s) => out.push(s),
@@ -46,7 +53,10 @@ async function run(
 
 test("CLI reads Pull URL targets through configured host, including watch and review retrieval", async () => {
   for (const [command, suffix] of [
-    ["show https://pull.starkedev.net/.loom/3", "show"],
+    ["show https://pull.example.org/.loom/3", "show"],
+    ["show https://pull.example.org/starkedev/.loom/3", "show"],
+    ["show https://pull.example.org/starkedev/.loom/pull/3", "show"],
+    ["show " + origin + "/starkedev/.loom/pull/3/", "show"],
     ["comments starkedev/.loom 3 --unresolved", "comments?unresolved=1"],
     ["files .loom 3", "files"],
     ["checks .loom 3", "checks"],
@@ -78,7 +88,7 @@ test("writes pin the head, use a stable replay key, and include only command-spe
   const cases: [string, string, object, string?][] = [
     ["comment .loom 3 --body Hello", "comment", { body: "Hello" }],
     [
-      "comment .loom 3 --file a.ts --line 1",
+      "comment .loom 3 --file a.ts --line 1 --head " + head,
       "comment",
       group[0],
       group[0].body,
@@ -87,7 +97,7 @@ test("writes pin the head, use a stable replay key, and include only command-spe
     ["resolve .loom 3 15", "resolve", { id: 15 }],
     ["reopen .loom 3 15", "reopen", { id: 15 }],
     [
-      "review submit .loom 3",
+      "review submit .loom 3 --head " + head,
       "review-submit",
       { comments: group },
       JSON.stringify(group),
@@ -111,7 +121,8 @@ test("writes pin the head, use a stable replay key, and include only command-spe
   for (const [command, suffix, body, input] of cases) {
     const result = await run(command + " --request-id " + key, input);
     expect(result.code).toBe(0);
-    expect(result.calls[0].path).toBe(path + "show");
+    if (command.includes("--head")) expect(result.calls).toHaveLength(1);
+    else expect(result.calls[0].path).toBe(path + "show");
     expect(result.calls.at(-1)).toEqual({
       path: path + suffix,
       key,
@@ -128,22 +139,54 @@ test("writes pin the head, use a stable replay key, and include only command-spe
 test("reject malformed arguments before any network access", async () => {
   for (const cmd of [
     "show https://example.org/.loom/3",
-    "show https://evil@pull.starkedev.net/.loom/3",
+    "show https://evil@pull.example.org/.loom/3",
+    "show https://pull.example.org/starkedev/.loom/pulls/3",
+    "show https://pull.example.org/starkedev/.loom/pull/3/files",
+    "show https://pull.example.org/starkedev/.loom/pull",
+    "show https://pull.example.org/pull/starkedev/.loom/3",
     "show ../x 3",
     "show .loom 0",
     "list --mine --mine",
     "resolve .loom 3",
-    "review submit .loom 3",
+    "review submit .loom 3 --head " + head,
     "review run .loom 3 --unknown",
     "fix .loom 3",
     "fix .loom 3 --preview bad --dry-run",
-    "comment .loom 3 --line 1 --body bad",
+    "comment .loom 3 --line 1 --body bad --head " + head,
     "review run .loom 3 --head=",
     "review run .loom 3 --request-id=",
   ]) {
     const result = await run(cmd);
     expect(result.code).toBe(1);
     expect(result.calls).toHaveLength(0);
+  }
+});
+
+test("the server address must be configured and is never guessed", async () => {
+  for (const [env, message] of [
+    [{ PULL_ORIGIN: undefined }, "Set PULL_ORIGIN"],
+    [{ PULL_ORIGIN: "" }, "Set PULL_ORIGIN"],
+    [{ PULL_ORIGIN: "http://api.example.org" }, "PULL_ORIGIN must be"],
+    [{ PULL_PUBLIC_ORIGIN: "pull.example.org" }, "PULL_PUBLIC_ORIGIN must be"],
+    [{ PULL_PUBLIC_ORIGIN: undefined }, "Expected a Pull URL"],
+  ] as const) {
+    const command = "show https://pull.example.org/.loom/3";
+    const result = await run(command, "", undefined, env);
+    expect(result.code).toBe(1);
+    expect(result.calls).toHaveLength(0);
+    expect(result.err[0]).toContain(message);
+  }
+});
+
+test("inline comments never attach to a head the caller did not name", async () => {
+  for (const [command, input] of [
+    ["comment .loom 3 --file a.ts --line 1 --body Hello", ""],
+    ["review submit .loom 3", JSON.stringify(group)],
+  ]) {
+    const result = await run(command, input);
+    expect(result.code).toBe(1);
+    expect(result.calls).toHaveLength(0);
+    expect(result.err[0]).toContain("--head");
   }
 });
 

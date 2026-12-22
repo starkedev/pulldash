@@ -66,7 +66,7 @@ function fixture() {
       body: data ? JSON.stringify({ head, ...data }) : undefined,
     });
   }
-  return { send, start, calls };
+  return { db, send, start, calls };
 }
 test("authorization precedes upstream requests, mutations and replay", async () => {
   const { send, calls } = fixture();
@@ -98,6 +98,17 @@ test("authorization precedes upstream requests, mutations and replay", async () 
     partial: true,
     errors: [repo],
   });
+});
+test("a comment sent again reports its newest job", async () => {
+  const { db, send } = fixture();
+  for (const id of ["released", "current"])
+    db.run("INSERT INTO jobs VALUES(?,?,3,'failed',?)", [
+      id,
+      repo,
+      JSON.stringify({ job: { id, replies: [{ root: 1, reply: 8 }] } }),
+    ]);
+  const { comments } = await (await send("comments")).json();
+  expect(comments[0].submission.id).toBe("current");
 });
 test("request reservation survives response loss and restart, never resends or leaks credentials", async () => {
   for (const body of ["ok", "lost"]) {

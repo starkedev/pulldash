@@ -84,6 +84,7 @@ type Comment = {
   diff_hunk: string;
 };
 class Problem extends Error {}
+class Moved extends Problem {}
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Problem(message);
 }
@@ -279,6 +280,8 @@ function history(db: Database, repo: string) {
   return {
     save,
     insert,
+    release: (id: string) =>
+      db.run("DELETE FROM claims WHERE repo=? AND job=?", [repo, id]),
     active: () => records("state='running'"),
     recent: (pr: number, summary = false, all = false) => {
       // Keep patches and private thread context out of polling responses.
@@ -342,18 +345,18 @@ export function createWorker(
     return selected;
   }
   const active = new Set<Promise<void>>();
-  async function run(record: RecordData, resuming: boolean) {
+  async function run(record: RecordData) {
     const j = record.job;
     const { gh, store, profile } = repository(j.repo);
     function checkpoint(stage: string) {
       j.stage = stage;
       store.save(record);
     }
-    async function verify(expected: string, justPushed = false) {
+    async function latest(pushed: boolean) {
       let current = await gh.pull(j.pr);
       // GitHub can briefly serve the old PR head after accepting a Git push.
       // Only re-read that exact predecessor, never retry the write.
-      if (justPushed) {
+      if (pushed) {
         for (const delay of [250, 500, 1000, 2000]) {
           if (current.branch !== record.branch || current.head !== j.head)
             break;
@@ -361,6 +364,27 @@ export function createWorker(
           current = await gh.pull(j.pr);
         }
       }
+      return current;
+    }
+    // A saved tip only proves that a push was attempted. The branch decides
+    // whether to finish that fix, prepare a new one or give the replies back.
+    async function landed() {
+      if (!j.tip) return false;
+      const current = await latest(j.tip !== j.head);
+      const sameBranch = current.branch === record.branch;
+      if (sameBranch && current.head === j.tip) return true;
+      // These replies were answered. Keep the claims so no second fix runs.
+      check(
+        !j.confirmedPush && !j.comments.length && !record.pending,
+        "PR moved after this group finished its fix. Its replies will not be sent again. Check the branch."
+      );
+      if (sameBranch && current.head === j.head) return false;
+      throw new Moved(
+        "PR moved after this fix was prepared. Check the branch, then submit the queued comments again."
+      );
+    }
+    async function verify(expected: string, justPushed = false) {
+      const current = await latest(justPushed);
       check(
         current.branch === record.branch && current.head === expected,
         "PR moved. Check the branch before submitting again."
@@ -412,10 +436,12 @@ export function createWorker(
         store.save(record);
       }
     }
+    let preparing = false;
     try {
-      if (!resuming) {
+      if (!(await landed())) {
+        preparing = true;
         j.startedAt ??= new Date().toISOString();
-        store.save(record);
+        checkpoint("Preparing fix");
         await verify(j.head);
         const result = await runner.prepare(
           j.repo,
@@ -452,7 +478,8 @@ export function createWorker(
         j.tip && record.summary && j.fixRun,
         "Interrupted before push. Inspect and start a new group."
       );
-      await verify(j.tip, !resuming && j.tip !== j.head);
+      await verify(j.tip, preparing && j.tip !== j.head);
+      preparing = false;
       if (j.tip !== j.head) {
         j.confirmedPush = j.tip;
         store.save(record);
@@ -494,31 +521,38 @@ export function createWorker(
     } catch (error) {
       if (error instanceof ProviderPaused) {
         j.status = "paused";
-        j.stage = error.provider + (j.tip ? " review" : " fix");
+        j.stage = error.provider + (preparing ? " fix" : " review");
         j.pauseId = crypto.randomUUID();
         j.error = error.message;
         store.save(record);
         return;
       }
       j.status = "failed";
-      j.retryable = !!j.tip;
+      // Without a tip nothing was pushed. Keep the tip and claims whenever a
+      // push could still have landed, so only one job can act on a comment.
+      j.retryable = !!j.tip && !(error instanceof Moved);
       j.error =
         error instanceof Problem || error instanceof CheckFailed
           ? error.message
           : "Stopped during " +
             j.stage +
             ". Inspect the PR and worker configuration.";
-      store.save(record);
+      db.transaction(() => {
+        store.save(record);
+        if (j.retryable) return;
+        store.release(j.id);
+        for (const r of j.replies) queue.mark(j.repo, j.pr, r, "queued");
+      })();
     }
   }
-  function launch(record: RecordData, resuming = false) {
-    const task = run(record, resuming).finally(() => active.delete(task));
+  function launch(record: RecordData) {
+    const task = run(record).finally(() => active.delete(task));
     active.add(task);
   }
   for (const [repo, { store }] of repositories) {
     for (const record of store.active()) {
       check(record.job.repo === repo, "Inconsistent stored repository.");
-      launch(record, true);
+      launch(record);
     }
   }
   const app = new Hono();
@@ -630,15 +664,16 @@ export function createWorker(
           store.recent(pr, true)[0]?.id === prior.job.id,
           "A newer group superseded this attempt."
         );
-        const retryCodex = paused && !prior.job.tip;
         prior.job.status = "running";
         if (paused)
-          prior.job.stage = retryCodex ? "Preparing fix" : "Reviewing changes";
+          prior.job.stage = prior.job.stage.endsWith(" fix")
+            ? "Preparing fix"
+            : "Reviewing changes";
         delete prior.job.pauseId;
         delete prior.job.retryable;
         delete prior.job.error;
         store.save(prior);
-        launch(prior, !retryCodex);
+        launch(prior);
       }
       return { job: prior.job, created: false };
     }
@@ -839,7 +874,6 @@ export function createWorker(
           : job.status === "failed" && job.retryable),
       "Cannot restart this job."
     );
-    check(head === (job.tip ?? job.head), "Branch moved.");
     return (await submit({ ...job, pauseId })).job.id;
   }
   app.all("*", (c) => c.json({ error: "Unknown agent endpoint." }, 404));
@@ -869,6 +903,7 @@ export function createWorker(
               status,
               stage,
               pauseId,
+              error,
               retryable,
               comments,
               acceptedAt,
@@ -885,6 +920,7 @@ export function createWorker(
               status,
               stage,
               pauseId,
+              error,
               retryable,
               comments,
               acceptedAt,

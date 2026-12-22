@@ -114,7 +114,11 @@ test("CLI and browser share submitted replies through one authenticated worker",
     const errors: string[] = [];
     let output = "";
     const code = await main([...args.split(" "), "--json"], {
-      env: { PULL_TOKEN: token, PULL_OWNER: "owner" },
+      env: {
+        PULL_ORIGIN: config.origin,
+        PULL_TOKEN: token,
+        PULL_OWNER: "owner",
+      },
       stdin: () => null,
       send: async (r) => app.fetch(r),
       out: (s) => (output = s),

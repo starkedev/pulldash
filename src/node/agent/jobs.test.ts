@@ -58,6 +58,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     pushes: 0,
     draft: false,
     failPush: false,
+    losePush: false,
     body: "please fix",
     oldHeadReads: 0,
     fallback: false,
@@ -96,6 +97,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
           state.pushes++;
           expect(state.head).toBe(head);
           state.head = state.tip;
+          if (state.losePush) throw Error("connection lost");
         },
       };
     },
@@ -658,6 +660,144 @@ test("unconfirmed pushes stay distinct from a verified push with a failed public
     const job = worker.service.jobs(config.repo, 1)[0];
     expect(job.status).toBe("failed");
     expect(job.confirmedPush).toBe(failPush ? undefined : fix);
+  }
+});
+
+test("a restart during preparation prepares again, or releases the comments if the branch moved", async () => {
+  for (const moved of [false, true]) {
+    const { worker, submit, status, state, prepared, posted, start, db } =
+      fixture();
+    state.paused = "Codex";
+    await submit();
+    await worker.settle();
+    state.paused = "";
+    if (moved) state.head = fix;
+    db.run(
+      "UPDATE jobs SET state='running',data=json_set(data,'$.job.status','running')"
+    );
+    await start().settle();
+    if (!moved) {
+      expect(await status()).toMatchObject({ status: "done", tip: fix });
+      expect(prepared).toHaveLength(2);
+      expect(state.pushes).toBe(1);
+      expect(posted).toHaveLength(4);
+      continue;
+    }
+    expect(await status()).toMatchObject({
+      status: "failed",
+      retryable: false,
+    });
+    expect((await status()).error).toContain("PR moved");
+    expect(prepared).toHaveLength(1);
+    expect(worker.service.selection(config.repo, 1).replies).toEqual(
+      group.replies
+    );
+    state.tip = next;
+    expect((await submit({ ...group, head: fix })).status).toBe(202);
+    await worker.settle();
+    expect((await status()).status).toBe("done");
+  }
+});
+
+test("a rejected push is prepared again from the browser or CLI, keeping its claims until it lands", async () => {
+  for (const cli of [false, true]) {
+    const { worker, submit, status, state, prepared, posted } = fixture();
+    const retry = async (pauseId?: string) => {
+      if (cli)
+        await worker.service.restart(
+          config.repo,
+          1,
+          (await status()).id,
+          initial,
+          pauseId
+        );
+      else await submit({ ...group, pauseId });
+      await worker.settle();
+    };
+    state.failPush = true;
+    await submit();
+    await worker.settle();
+    await retry();
+    expect(await status()).toMatchObject({ status: "failed", retryable: true });
+    expect(worker.service.selection(config.repo, 1).replies).toEqual([]);
+    state.paused = "Codex";
+    await retry();
+    const paused = await status();
+    expect(paused).toMatchObject({ status: "paused", stage: "Codex fix" });
+    state.paused = "";
+    state.failPush = false;
+    await retry(paused.pauseId);
+    expect(await status()).toMatchObject({ status: "done", tip: fix });
+    expect(prepared).toHaveLength(4);
+    expect(state.pushes).toBe(1);
+    expect(posted).toHaveLength(4);
+  }
+});
+
+test("an unconfirmed push that landed is finished without another fix", async () => {
+  const { worker, submit, status, state, prepared, posted } = fixture();
+  state.losePush = true;
+  await submit();
+  await worker.settle();
+  expect((await status()).status).toBe("failed");
+  await submit();
+  await worker.settle();
+  expect(await status()).toMatchObject({ status: "done", confirmedPush: fix });
+  expect(prepared).toHaveLength(1);
+  expect(state.pushes).toBe(1);
+  expect(posted).toHaveLength(4);
+});
+
+test("resuming on an unexpected head stops, and only an unconfirmed push gives its comments back", async () => {
+  for (const { tip, moved, answered } of [
+    { tip: fix, moved: next, answered: false },
+    { tip: fix, moved: next, answered: true },
+    // The fix was removed on purpose.
+    { tip: fix, moved: initial, answered: true },
+    // No change was needed, and a reply already says so.
+    { tip: initial, moved: fix, answered: true },
+  ]) {
+    const { worker, submit, status, state, prepared, db } = fixture();
+    const s = worker.service;
+    state.tip = tip;
+    state.lost = answered;
+    state.failPush = !answered;
+    await submit();
+    await worker.settle();
+    state.head = moved;
+    const { id } = await status();
+    await s.restart(config.repo, 1, id, moved);
+    await worker.settle();
+    expect(s.jobs(config.repo, 1)[0]).toMatchObject({
+      id,
+      status: "failed",
+      retryable: answered,
+      error: expect.stringContaining("PR moved"),
+    });
+    expect(prepared).toHaveLength(1);
+    const owners = () => db.query("SELECT DISTINCT job FROM claims").all();
+    if (answered) {
+      expect(s.selection(config.repo, 1).replies).toEqual([]);
+      expect(owners()).toEqual([{ job: id }]);
+      state.head = tip;
+      await submit();
+      await worker.settle();
+      expect(await status()).toMatchObject({ id, status: "done" });
+      expect(prepared).toHaveLength(1);
+      continue;
+    }
+    expect(s.selection(config.repo, 1).replies).toEqual(group.replies);
+    await expect(s.restart(config.repo, 1, id, moved)).rejects.toThrow(
+      "Cannot restart"
+    );
+    state.failPush = false;
+    const again = { ...group, head: moved };
+    expect((await submit(again)).status).toBe(202);
+    expect((await submit(again)).status).toBe(200);
+    await worker.settle();
+    expect(prepared).toHaveLength(2);
+    expect(owners()).toEqual([{ job: (await status()).id }]);
+    expect(owners()).not.toEqual([{ job: id }]);
   }
 });
 

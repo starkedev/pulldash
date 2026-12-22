@@ -154,8 +154,11 @@ export function pullRoutes(
       if (action === "comments") {
         const states = service.states(repo, pr),
           jobs = service.jobs(repo, pr);
+        // Newest first, and a released comment can be in more than one job.
         const claimed = new Map(
-          jobs.flatMap((j) => j.replies.map((r) => [r.reply, j] as const))
+          jobs
+            .reverse()
+            .flatMap((j) => j.replies.map((r) => [r.reply, j] as const))
         );
         for (const item of result.comments) {
           const job = claimed.get(item.id);

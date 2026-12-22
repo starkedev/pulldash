@@ -1,9 +1,13 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { usePRReviewSelector, usePRReviewStore } from "../contexts/pr-review";
@@ -69,7 +73,9 @@ export function reconcileQueue(
 }
 
 export function remaining(group: Group, jobs: Job[]): Group {
-  const sent = new Set(jobs.flatMap((j) => j.replies.map((r) => r.reply)));
+  // A failed job that cannot be retried has given its replies back.
+  const held = jobs.filter((j) => j.status !== "failed" || j.retryable);
+  const sent = new Set(held.flatMap((j) => j.replies.map((r) => r.reply)));
   const replies = group.replies.filter((r) => !sent.has(r.reply));
   return replies.length === group.replies.length
     ? group
@@ -83,21 +89,34 @@ export function withCachedPatches(previous: Job[], summary: Job[]) {
   return summary.map((j) => ({ ...j, patch: patches.get(j.id) }));
 }
 
-export function agentLabel(jobs: Job[], id: number) {
-  for (const job of jobs) {
-    const comment = job.comments.find((c) => c.id === id);
-    if (comment) {
-      const role =
-        comment.role ??
-        (comment.provider === "Claude"
-          ? "review"
-          : comment.provider === "Codex"
-            ? "fix"
-            : undefined);
-      if (role)
-        return comment.provider + (role === "review" ? " · Review" : " · Fix");
-    }
+// The focus listener outlives many renders. Compare against the jobs accepted
+// last, never the ones its closure captured.
+export function createJobLog() {
+  let latest: Job[] = [];
+  return {
+    accept(updated: Job[], summary = false) {
+      latest = summary ? withCachedPatches(latest, updated) : updated;
+      return latest;
+    },
+    differs: ([job]: Job[]) =>
+      job?.id !== latest[0]?.id || job?.status !== latest[0]?.status,
+  };
+}
+
+export function agentLabels(jobs: Job[]) {
+  const labels = new Map<number, string>();
+  for (const { id, provider, role } of jobs.flatMap((j) => j.comments)) {
+    const kind =
+      role ??
+      (provider === "Claude"
+        ? "review"
+        : provider === "Codex"
+          ? "fix"
+          : undefined);
+    if (kind && !labels.has(id))
+      labels.set(id, provider + (kind === "review" ? " · Review" : " · Fix"));
   }
+  return labels;
 }
 
 async function request<T>(
@@ -121,19 +140,73 @@ async function request<T>(
   return result;
 }
 
-const AgentContext = createContext<{
-  queue?: (root: number, reply: number) => void;
-  pending: number[];
-  jobs: Job[];
+type Queue = (root: number, reply: number) => void;
+type AgentState = {
+  labels: Map<number, string>;
+  pending: Set<number>;
+  queue?: Queue;
+};
+function createAgentStore() {
+  let state: AgentState = { labels: new Map(), pending: new Set() };
+  const listeners = new Set<() => void>();
+  return {
+    read: () => state,
+    publish(next: AgentState) {
+      state = next;
+      for (const listener of listeners) listener();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+  };
+}
+const BarContext = createContext<ReactNode>(null);
+// Every comment and thread in the PR reads this store. Selecting from it keeps
+// a poll from rendering those whose own label or queue state is unchanged.
+const AgentContext = createContext(createAgentStore());
+function useAgent<T extends string | Queue | undefined>(
+  select: (state: AgentState) => T
+) {
+  const { subscribe, read } = useContext(AgentContext);
+  const snapshot = () => select(read());
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
+}
+
+export function AgentProvider({
+  bar,
+  jobs,
+  replies,
+  queue,
+  children,
+}: {
   bar: ReactNode;
-}>({ pending: [], jobs: [], bar: null });
+  jobs: Job[];
+  replies: Reply[];
+  queue?: Queue;
+  children: ReactNode;
+}) {
+  const [store] = useState(createAgentStore);
+  const labels = useMemo(() => agentLabels(jobs), [jobs]);
+  const pending = useMemo(() => new Set(replies.map((r) => r.root)), [replies]);
+  useLayoutEffect(
+    () => store.publish({ labels, pending, queue }),
+    [store, labels, pending, queue]
+  );
+  return (
+    <AgentContext.Provider value={store}>
+      <BarContext.Provider value={bar}>{children}</BarContext.Provider>
+    </AgentContext.Provider>
+  );
+}
+
 export function ResumeGroup({
   job,
   busy,
   stale,
   onResume,
 }: {
-  job: Pick<Job, "status" | "retryable" | "pauseId" | "tip">;
+  job: Pick<Job, "status" | "retryable" | "pauseId" | "stage">;
   busy: boolean;
   stale: boolean;
   onResume: () => void;
@@ -142,31 +215,36 @@ export function ResumeGroup({
   if (!paused && !(job.status === "failed" && job.retryable)) return null;
   // A pushed fix makes the mounted diff stale. The reviewer can still check the
   // saved patch because the server verifies its tip again before resuming.
+  // A tip alone is not proof of a push, so read the paused step instead.
+  const reviewing = job.stage.endsWith(" review");
   return (
     <button
       className={button}
-      disabled={busy || (stale && !(paused && job.tip))}
+      disabled={busy || (stale && !(paused && reviewing))}
       onClick={onResume}
     >
-      {paused ? (job.tip ? "Resume review" : "Retry fix") : "Resume group"}
+      {paused ? (reviewing ? "Resume review" : "Retry fix") : "Resume group"}
     </button>
   );
 }
 
 export function AgentBar() {
-  return useContext(AgentContext).bar;
+  return useContext(BarContext);
+}
+export function useAgentLabel(id: number) {
+  return useAgent((s) => s.labels.get(id));
 }
 export function AgentBadge({ id }: { id: number }) {
-  const label = agentLabel(useContext(AgentContext).jobs, id);
+  const label = useAgentLabel(id);
   return label ? (
     <span className="rounded bg-muted px-1.5 text-xs font-medium">{label}</span>
   ) : null;
 }
 export function useAgentQueue(root?: number) {
-  const { queue, pending } = useContext(AgentContext);
-  return root && queue && !pending.includes(root)
-    ? (reply: number) => queue(root, reply)
-    : undefined;
+  const queue = useAgent((s) =>
+    root && !s.pending.has(root) ? s.queue : undefined
+  );
+  return root && queue ? (reply: number) => queue(root, reply) : undefined;
 }
 export function QueueButton({
   disabled,
@@ -243,6 +321,7 @@ function AgentSession({
   const query = new URLSearchParams({ repo, pr: String(pr) }).toString();
   const [key, setKey] = useState(unlocked?.user === user ? unlocked.key : "");
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [log] = useState(createJobLog);
   const [group, setGroup] = useState(empty);
   const [local, setLocal] = useState(() => load(scope).replies);
   const current = useRef(group);
@@ -260,7 +339,7 @@ function AgentSession({
     activeScope.current = scope;
     setAccount(user);
     setKey(unlocked?.user === user ? unlocked.key : "");
-    setJobs([]);
+    setJobs(log.accept([]));
     setLoaded(false);
     setRange(undefined);
     setError("");
@@ -295,9 +374,7 @@ function AgentSession({
   }
   function accept(updated: Job[], summary = false) {
     if (activeScope.current !== scope) return;
-    setJobs((previous) =>
-      summary ? withCachedPatches(previous, updated) : updated
-    );
+    setJobs(log.accept(updated, summary));
     const next = remaining(current.current, updated);
     if (next !== current.current) {
       save(next);
@@ -356,11 +433,7 @@ function AgentSession({
         .then((result) => {
           if (closed) return;
           syncQueue(result.queue);
-          if (
-            result.jobs[0]?.id !== jobs[0]?.id ||
-            result.jobs[0]?.status !== jobs[0]?.status
-          )
-            setRefresh((n) => n + 1);
+          if (log.differs(result.jobs)) setRefresh((n) => n + 1);
         })
         .catch((e) => {
           if (!closed) report(e);
@@ -468,6 +541,8 @@ function AgentSession({
     void changeQueue(root, reply, false);
     if (panel.current) panel.current.open = true;
   }
+  // Everything else changeQueue reads is a ref, a setter or fixed for this PR.
+  const stableQueue = useCallback(queue, [key, scope]);
   const locked = busy || running || stale;
   const bar = !enabled ? null : (
     <details
@@ -546,7 +621,7 @@ function AgentSession({
                   unlocked = undefined;
                   setKey("");
                   setLoaded(false);
-                  setJobs([]);
+                  setJobs(log.accept([]));
                   setRange(undefined);
                   setError("");
                 }}
@@ -663,19 +738,18 @@ function AgentSession({
     </details>
   );
   return (
-    <AgentContext.Provider
-      value={{
-        bar,
-        jobs,
-        pending: group.replies.map((r) => r.root),
-        queue:
-          enabled && loaded && !stale && !busy && group.replies.length < 30
-            ? queue
-            : undefined,
-      }}
+    <AgentProvider
+      bar={bar}
+      jobs={jobs}
+      replies={group.replies}
+      queue={
+        enabled && loaded && !stale && !busy && group.replies.length < 30
+          ? stableQueue
+          : undefined
+      }
     >
       {children}
-    </AgentContext.Provider>
+    </AgentProvider>
   );
 }
 function QueuedReply({ root, reply }: Reply) {

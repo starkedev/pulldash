@@ -24,7 +24,8 @@ const help = `pull · Review pull requests with a Pull token
 PR is REPO NUMBER, OWNER/REPO NUMBER or a Pull URL.
 Use --json for structured output. Comment bodies default to stdin.
 Writes accept --head SHA and --request-id ID. Reuse both on retry.
-Set PULL_TOKEN and optionally PULL_ORIGIN and PULL_OWNER.
+Inline comments and review submit require --head, the commit you read.
+Set PULL_ORIGIN and PULL_TOKEN, optionally PULL_PUBLIC_ORIGIN and PULL_OWNER.
 Incremental review falls back to a full review without a valid baseline.
 Comments display “Pull agent”. Only --publish posts review run findings.`;
 
@@ -92,27 +93,33 @@ function integer(value: string) {
   return Number(value);
 }
 
-function target(args: string[], origin: string, owner: string) {
+function httpsOrigin(value: string, name: string) {
+  const url = URL.parse(value);
+  check(
+    url?.protocol === "https:" && url.origin === value,
+    name + " must be an HTTPS origin without a trailing slash."
+  );
+  return value;
+}
+
+function target(args: string[], origins: string[], owner: string) {
   let repo = args.shift() ?? "";
   let pr;
   if (repo.startsWith("https://")) {
     const url = URL.parse(repo);
     check(
       url &&
-        [
-          origin,
-          "https://pull.starkedev.net",
-          "https://pulldash.tiny.internal",
-        ].includes(url.origin) &&
+        origins.includes(url.origin) &&
         !url.username &&
         !url.password &&
         !url.search &&
         !/[\\%]/.test(repo) &&
         !/\/\.{1,2}\//.test(repo),
-      "Expected a Pull URL."
+      "Expected a Pull URL on PULL_ORIGIN or PULL_PUBLIC_ORIGIN."
     );
     const parts = url.pathname.slice(1).replace(/\/$/, "").split("/");
     pr = parts.pop();
+    if (parts.length === 3 && parts[2] === "pull") parts.pop();
     repo = parts.join("/");
   } else pr = args.shift();
   if (!repo.includes("/")) repo = owner + "/" + repo;
@@ -221,17 +228,22 @@ export async function main(
       tokens.filter((t) => t.kind === "option").length === Object.keys(v).length
     );
     const opt = (key: string) => String(v[key] ?? "");
-    const origin = io.env.PULL_ORIGIN ?? "https://pulldash.tiny.internal";
-    const url = URL.parse(origin);
     check(
-      url?.protocol === "https:" && url.origin === origin,
-      "PULL_ORIGIN must be an HTTPS origin without a trailing slash."
+      io.env.PULL_ORIGIN,
+      "Set PULL_ORIGIN to your Pull server, for example https://pull.example.org."
     );
+    // Only this origin receives the token. The public origin is for links.
+    const origin = httpsOrigin(io.env.PULL_ORIGIN, "PULL_ORIGIN");
+    const origins = [origin];
+    if (io.env.PULL_PUBLIC_ORIGIN)
+      origins.push(
+        httpsOrigin(io.env.PULL_PUBLIC_ORIGIN, "PULL_PUBLIC_ORIGIN")
+      );
     check(/^[\w-]{32,256}$/.test(token), "Set PULL_TOKEN.");
     const path =
       command === "list"
         ? "/pulls"
-        : target(pos, origin, io.env.PULL_OWNER ?? "starkedev");
+        : target(pos, origins, io.env.PULL_OWNER ?? "starkedev");
     const data: Record<string, unknown> = {};
     const query = new URLSearchParams();
     if ("baseline" in v) {
@@ -252,6 +264,11 @@ export async function main(
       else data.id = id;
     }
     check(!pos.length);
+    check(
+      "head" in v ||
+        !(command === "review-submit" || "file" in v || "line" in v),
+      "Supply --head with the commit you reviewed. Run show before diff to read it."
+    );
     if ("file" in v || "line" in v) {
       check(opt("file").trim(), "Supply --file and --line together.");
       data.file = v.file;

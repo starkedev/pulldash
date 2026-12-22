@@ -1,11 +1,17 @@
 import { test, expect } from "bun:test";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  agentLabel,
+  agentLabels,
+  AgentProvider,
+  createJobLog,
   reconcileQueue,
   remaining,
   AgentPatch,
   ResumeGroup,
+  useAgentLabel,
+  useAgentQueue,
   withCachedPatches,
 } from "./agent-review";
 
@@ -36,11 +42,17 @@ test("a restored queue drops only acknowledged reply IDs and keeps new work in t
   expect(
     remaining({ ...group, replies: [...group.replies, next] }, [job]).replies
   ).toEqual([next]);
-  expect(agentLabel([job], 10)).toBe("Codex · Fix");
-  expect(agentLabel([job], 11)).toBe("Claude · Review");
-  expect(agentLabel([job], 12)).toBe("agy · Fix");
-  expect(agentLabel([job], 13)).toBe("agy · Review");
-  expect(agentLabel([job], 2)).toBeUndefined();
+  const failed = { ...job, status: "failed" as const };
+  expect(remaining(group, [{ ...failed, retryable: false }])).toBe(group);
+  expect(remaining(group, [{ ...failed, retryable: true }]).replies).toEqual(
+    []
+  );
+  expect([...agentLabels([job])]).toEqual([
+    [10, "Codex · Fix"],
+    [11, "Claude · Review"],
+    [12, "agy · Fix"],
+    [13, "agy · Review"],
+  ]);
 });
 
 test("each round shows its range without mounting the patch until expanded", () => {
@@ -75,18 +87,108 @@ test("status polling retains only patches for matching job IDs", () => {
 });
 
 test("a stale full diff permits resuming only the saved review", () => {
-  const render = (tip?: string) =>
+  const render = (stage: string) =>
     renderToStaticMarkup(
       <ResumeGroup
-        job={{ status: "paused", pauseId: "pause", tip }}
+        job={{ status: "paused", pauseId: "pause", stage }}
         stale
         busy={false}
         onResume={() => {}}
       />
     );
-  expect(render()).toContain(" disabled=");
-  expect(render("pushed")).toContain("Resume review");
-  expect(render("pushed")).not.toContain(" disabled=");
+  expect(render("Codex fix")).toContain("Retry fix");
+  expect(render("Codex fix")).toContain(" disabled=");
+  expect(render("Claude review")).toContain("Resume review");
+  expect(render("Claude review")).not.toContain(" disabled=");
+});
+
+test("a focus check compares against the jobs accepted last", () => {
+  const job = {
+    id: "a",
+    head: "a",
+    baseline: "b",
+    status: "running" as const,
+    stage: "fix",
+    replies: [],
+    comments: [],
+  };
+  const done = { ...job, status: "done" as const };
+  const { accept, differs } = createJobLog();
+  expect(differs([job])).toBe(true);
+  accept([job]);
+  accept([done]);
+  expect(differs([{ ...done }])).toBe(false);
+  expect(differs([job])).toBe(true);
+  accept([{ ...job, id: "b" }, done], true);
+  expect(differs([{ ...job, id: "b" }])).toBe(false);
+});
+
+test("a poll renders only the comments and threads whose own state changed", () => {
+  // The readers render nothing, so React needs only an inert container.
+  const document = { addEventListener() {}, activeElement: null };
+  const container = {
+    nodeType: 1,
+    tagName: "DIV",
+    ownerDocument: document,
+    addEventListener() {},
+  } as unknown as Element;
+  const globals = globalThis as Record<string, unknown>;
+  const { window, IS_REACT_ACT_ENVIRONMENT } = globals;
+  globals.window = { document, HTMLIFrameElement: class {} };
+  globals.IS_REACT_ACT_ENVIRONMENT = true;
+  const renders: string[] = [];
+  function Badge({ id }: { id: number }) {
+    renders.push(id + ":" + useAgentLabel(id));
+    return null;
+  }
+  function Thread({ root }: { root: number }) {
+    renders.push(root + ":" + !!useAgentQueue(root));
+    return null;
+  }
+  const children = [
+    <Badge key="a" id={10} />,
+    <Badge key="b" id={11} />,
+    <Thread key="c" root={1} />,
+    <Thread key="d" root={2} />,
+  ];
+  const queue = () => {};
+  const root = createRoot(container);
+  // Each poll delivers new objects, as a parsed response does.
+  function poll(replies: number[], ids: number[]) {
+    renders.length = 0;
+    act(() =>
+      root.render(
+        <AgentProvider
+          bar={"Running " + ids.length}
+          queue={queue}
+          replies={replies.map((root) => ({ root, reply: root + 100 }))}
+          jobs={[
+            {
+              id: "job",
+              head: "a",
+              baseline: "b",
+              status: "running",
+              stage: "review",
+              replies: [],
+              comments: ids.map((id) => ({ id, provider: "Codex" })),
+            },
+          ]}
+        >
+          {children}
+        </AgentProvider>
+      )
+    );
+    return [...renders];
+  }
+  try {
+    poll([1], [10]);
+    expect(poll([1], [10])).toEqual([]);
+    expect(poll([1], [10, 11])).toEqual(["11:Codex · Fix"]);
+    expect(poll([1, 2], [10, 11])).toEqual(["2:false"]);
+    act(() => root.unmount());
+  } finally {
+    Object.assign(globals, { window, IS_REACT_ACT_ENVIRONMENT });
+  }
 });
 
 test("stale queue polls preserve the selection and a shared edit resets the range", () => {
