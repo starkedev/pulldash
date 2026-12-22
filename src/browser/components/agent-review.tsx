@@ -51,6 +51,43 @@ export function agentLabels(jobs: Job[], previous = noLabels) {
   return same ? previous : labels;
 }
 
+type Draft = {
+  message: string;
+  id?: string;
+  head?: string;
+  ids?: number[];
+  // Instructions of stopped groups, until it is clear whether they were used.
+  held?: { id: string; message: string }[];
+};
+// Frees the form once its group stops, and puts instructions back if no fix came
+// of them. Never replaces text the user has typed since.
+export function settleDraft(draft: Draft, jobs: Job[]): Draft {
+  const receipt = jobs.find((j) => j.id === draft.id);
+  let next = draft;
+  if (receipt && receipt.status !== "running") {
+    const { message } = draft;
+    const held = [...(draft.held ?? []), { id: receipt.id, message }];
+    next = { message: "", held: held.filter((h) => h.message) };
+  }
+  for (const entry of [...(next.held ?? [])].reverse()) {
+    const job = jobs.find((j) => j.id === entry.id);
+    if (!job || job.status === "running") continue;
+    const superseded = job !== jobs[0];
+    const unused =
+      job.status === "failed"
+        ? !job.retryable
+        : job.status === "paused" && superseded && !job.tip;
+    if (!unused && job.status !== "done" && !superseded) continue;
+    if (unused && (next.id || next.message)) continue;
+    next = {
+      ...next,
+      message: unused ? entry.message : next.message,
+      held: next.held?.filter((h) => h !== entry),
+    };
+  }
+  return next;
+}
+
 // The worker answered that it did not take this request. Any other failure
 // leaves the outcome unknown.
 class Rejected extends Error {}
@@ -227,20 +264,19 @@ function AgentFooter({
   const [draft, setDraft] = useState(() => restore(scope));
   const sending = useRef(false);
   const running = jobs.some((j) => j.status === "running");
-  const refused = inbox?.eligible === false;
-  const eligible = open && !refused;
+  const eligible = open && inbox?.eligible !== false;
   const stale = eligible && !!inbox && mountedHead !== inbox.head;
   // A request the worker has not accounted for yet. Its payload stays fixed, and
   // sending it again under the same ID cannot start a second job.
   const unconfirmed = !!draft.id && !jobs.some((j) => j.id === draft.id);
-  function save(next: Draft) {
+  function save(change: Draft) {
+    const next = { held: draft.held, ...change };
     setDraft(next);
     try {
       sessionStorage.setItem(scope, JSON.stringify(next));
     } catch {}
   }
   useEffect(() => {
-    if (refused) return;
     let closed = false;
     let timer: number;
     async function sync(summary = false) {
@@ -258,12 +294,12 @@ function AgentFooter({
           timer = window.setTimeout(() => sync(true), 4000);
           return;
         }
-        if (!open) return;
-        const next = await request<Inbox>("inbox?" + query);
-        if (!closed) {
+        if (open) {
+          const next = await request<Inbox>("inbox?" + query);
+          if (closed) return;
           setInbox(next);
-          setError((old) => (old.startsWith("Refresh failed") ? "" : old));
         }
+        setError((old) => (old.startsWith("Refresh failed") ? "" : old));
       } catch (e) {
         if (!closed) {
           setError("Refresh failed. " + String(e));
@@ -280,26 +316,24 @@ function AgentFooter({
       window.clearTimeout(timer);
       window.removeEventListener("focus", focus);
     };
-  }, [open, refused, query, refresh, comments, threads, timeline]);
+  }, [open, query, refresh, comments, threads, timeline]);
   useEffect(() => onJobs(jobs), [jobs, onJobs]);
   useEffect(() => {
-    const receipt = jobs.find((j) => j.id === draft.id);
-    if (receipt && receipt.status !== "running") {
-      // The worker keeps the instructions of a group that can still resume.
-      const returned = receipt.status === "failed" && !receipt.retryable;
-      save({ message: returned ? draft.message : "" });
-      setError("");
-    }
+    const next = settleDraft(draft, jobs);
+    if (next === draft) return;
+    save(next);
+    if (next.id !== draft.id) setError("");
   }, [jobs, draft.id]);
   async function send(resume?: Job) {
     if (sending.current || (!resume && !inbox && !draft.id)) return;
     sending.current = true;
     setBusy(true);
     setError("");
+    const { held, ...typed } = draft;
     const submission = {
       head: inbox?.head,
       ids: inbox?.ids,
-      ...draft,
+      ...typed,
       id: draft.id ?? crypto.randomUUID(),
     };
     try {
@@ -389,7 +423,6 @@ function AgentFooter({
   );
 }
 type Inbox = { ids: number[]; head: string; eligible?: boolean };
-type Draft = { message: string; id?: string; head?: string; ids?: number[] };
 function restore(scope: string): Draft {
   try {
     const data = JSON.parse(sessionStorage.getItem(scope) ?? "null");

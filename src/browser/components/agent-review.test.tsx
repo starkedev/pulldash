@@ -9,6 +9,7 @@ import {
   AgentSession,
   agentLabels,
   SendForm,
+  settleDraft,
   AgentPatch,
   ResumeGroup,
   withCachedPatches,
@@ -145,6 +146,10 @@ async function withPage(
       action();
       for (let i = 0; i < 50; i++) await Promise.resolve();
     });
+  const button = (label: string) =>
+    [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === label
+    )!;
   function create() {
     let root = createRoot(container as unknown as HTMLElement);
     return {
@@ -154,10 +159,8 @@ async function withPage(
       settle,
       text: () => container.textContent,
       input: () => container.querySelector("textarea")!,
-      send: () =>
-        [...container.querySelectorAll("button")].find(
-          (b) => b.textContent === "Send to T3"
-        )!,
+      button,
+      send: () => button("Send to T3"),
       render: (
         props: Partial<Parameters<typeof AgentSession>[0]> = {},
         children: ReactNode = <AgentBar />
@@ -316,16 +319,57 @@ test("changing account keeps the page mounted and drops the previous account's s
   );
 });
 
-test("a group that pauses before its push frees the form", async () => {
+test("instructions return only when no fix came of them and the form is free", () => {
+  const group = { ...job, head: "abc", replies: [], comments: [] };
+  const old = (rest: object) => ({ ...group, id: "old", ...rest }) as any;
+  const newer = { ...group, id: "new", status: "done" as const };
+  const paused = old({ status: "paused" });
+  const held = [{ id: "old", message: "first" }];
+
+  const waiting = settleDraft({ message: "first", id: "old" }, [paused]);
+  expect(waiting).toEqual({ message: "", held });
+  expect(settleDraft(waiting, [paused])).toBe(waiting);
+  expect(settleDraft(waiting, [old({ status: "running" })])).toBe(waiting);
+
+  const failed = old({ status: "failed" });
+  const back = { message: "first", held: [] };
+  expect(settleDraft(waiting, [failed])).toEqual(back);
+  expect(settleDraft(waiting, [newer, paused])).toEqual(back);
+  for (const busy of [
+    { message: "typed since", held },
+    { message: "", id: "unanswered", held },
+  ])
+    expect(settleDraft(busy, [failed])).toBe(busy);
+  // The newer group frees the form, so the older text comes back.
+  expect(
+    settleDraft({ message: "second", id: "new", held }, [newer, paused])
+  ).toEqual(back);
+  // Used instructions never return.
+  for (const jobs of [
+    [old({ status: "done" })],
+    [newer, old({ status: "paused", tip: "fix" })],
+  ])
+    expect(settleDraft(waiting, jobs)).toEqual({ message: "", held: [] });
+});
+
+test("a group that pauses before its push frees the form and can return its text", async () => {
   let jobs: unknown[] = [];
   await withPage(
     (path, body) => {
       if (path === "status") return { body: { jobs } };
       if (path === "inbox") return { body: sent };
-      jobs = [{ ...job, id: body.id, status: "running" }];
+      if (path === "send") {
+        expect(body.held).toBeUndefined();
+        if (jobs.length) return { status: 409, body: { error: "PR busy" } };
+      }
+      jobs =
+        path === "resume"
+          ? [{ ...(jobs[0] as object), status: "failed" }]
+          : [{ ...job, id: body.id, status: "running" }];
       return { body: jobs[0] };
     },
     async (page) => {
+      page.browser.sessionStorage.setItem("fixture", '{"message":"private"}');
       await page.render();
       await page.tick();
       await page.settle(() => page.send().click());
@@ -334,7 +378,17 @@ test("a group that pauses before its push frees the form", async () => {
       jobs = [{ ...(jobs[0] as object), status: "paused", pauseId: "pause" }];
       await page.tick();
       expect(page.input().disabled).toBe(false);
+      expect(page.input().value).toBe("");
       expect(page.send().disabled).toBe(false);
+
+      // A refused request in between must not cost the held text.
+      await page.settle(() => page.send().click());
+      expect(page.text()).toContain("PR busy");
+      await page.reload();
+      await page.render();
+      await page.tick();
+      await page.settle(() => page.button("Retry fix").click());
+      expect(page.input().value).toBe("private");
     }
   );
 });
@@ -375,26 +429,50 @@ test("polling re-renders comment badges only when a label changes", async () => 
 test("a closed or ineligible PR neither polls nor shows an error", async () => {
   for (const open of [false, true]) {
     const calls: string[] = [];
+    let eligible = false;
     await withPage(
       (path) => {
         calls.push(path);
+        if (path === "status") return { body: { jobs: [] } };
         return {
-          body:
-            path === "status"
-              ? { jobs: [] }
-              : { eligible: false, head: "", ids: [] },
+          body: eligible ? sent : { eligible: false, head: "", ids: [] },
         };
       },
       async ({ browser, render, tick, settle, timers, text }) => {
         await render({ open });
         await tick();
-        await settle(() => browser.dispatchEvent(new browser.Event("focus")));
         expect(timers.size).toBe(0);
         expect(calls).toEqual(open ? ["status", "inbox"] : ["status"]);
         expect(text()).toBe("");
+
+        // Only the user coming back, or the PR reopening, checks again.
+        eligible = true;
+        if (open)
+          await settle(() => browser.dispatchEvent(new browser.Event("focus")));
+        else await render({ open: true });
+        await tick();
+        expect(text()).toContain("1 new comment");
       }
     );
   }
+});
+
+test("a closed PR recovers from one failed status read", async () => {
+  let down = true;
+  await withPage(
+    () => {
+      if (down) throw Error("connection lost");
+      return { body: { jobs: [{ ...job, status: "done" }] } };
+    },
+    async ({ render, tick, text }) => {
+      await render({ open: false });
+      await tick();
+      down = false;
+      await tick();
+      expect(text()).toContain("T3 done");
+      expect(text()).not.toContain("Refresh failed");
+    }
+  );
 });
 
 test("an unanswered submission keeps its ID and payload until the worker accounts for it", async () => {

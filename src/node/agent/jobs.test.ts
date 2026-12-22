@@ -66,6 +66,9 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
     checksFail: false,
     pushFails: "" as "" | "rejected" | "unanswered",
     commits: undefined as string[] | undefined,
+    count: undefined as number | undefined,
+    commitOnTop: false,
+    hold: undefined as { reached(): void; until: Promise<void> } | undefined,
     reviews: [] as unknown[],
   };
   const baselines: string[] = [];
@@ -104,6 +107,7 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
           if (state.pushFails === "rejected") throw Error("push failed");
           expect(state.head).toBe(head);
           state.head = state.tip;
+          if (state.commitOnTop) state.head = next;
           if (state.pushFails) throw Error("connection lost");
         },
       };
@@ -158,11 +162,17 @@ function fixture(targets?: ReturnType<typeof parseRepositories>) {
           },
         },
         base: { ref: state.baseBranch },
-        commits: commits.length,
+        commits: state.count ?? commits.length,
       });
     }
     if (path.endsWith("/commits"))
       return Response.json(commits.map((sha) => ({ sha })));
+    const { hold } = state;
+    if (hold && path.endsWith("/reviews")) {
+      state.hold = undefined;
+      hold.reached();
+      await hold.until;
+    }
     if (path.endsWith("/reviews"))
       return Response.json([
         { id: 88, body: "**Claude · Review** of abcd" },
@@ -765,6 +775,14 @@ test("a baseline lost to a rebase falls back to the current head", async () => {
   state.commits = [amended];
   expect((await sendAll()).status).toBe("done");
   expect(baselines).toEqual([initial, rebased, amended]);
+
+  // GitHub caps the list, so a missing baseline there proves nothing.
+  state.head = next;
+  state.tip = "f".repeat(40);
+  state.commits = [initial];
+  state.count = 300;
+  await sendAll("large PR");
+  expect(baselines.at(-1)).toBe(fix);
 });
 
 test("an ineligible PR has an empty inbox instead of an error", async () => {
@@ -815,6 +833,12 @@ test("resuming after an unconfirmed push follows the remote head", async () => {
     state.pushFails = "rejected";
     await sendAll();
     state.head = next;
+    state.commits = [initial, next];
+    // An incomplete list cannot show that the fix is missing.
+    state.count = 300;
+    expect(await resume()).toMatchObject({ status: "failed", retryable: true });
+    expect((await inbox()).ids).toEqual([]);
+    state.count = undefined;
     const stopped = await resume();
     expect(stopped).toMatchObject({ status: "failed", retryable: false });
     expect(stopped.error).toContain("send the comments again");
@@ -870,13 +894,14 @@ test("a newer group releases comments from an older one that never finished its 
     state.paused = state.pushFails = "";
     await sendAll("newer");
     expect((await inbox()).ids).toEqual(claimed);
-    const refused = await post("resume", {
+    await post("resume", {
       repo: config.repo,
       pr: 1,
       id: old.id,
       pauseId: old.pauseId,
     });
-    expect(refused.status).toBe(409);
+    await worker.settle();
+    expect(prepared).toHaveLength(2);
     state.tip = next;
     await sendAll();
     expect((await status()).replies).toHaveLength(5);
@@ -894,6 +919,84 @@ test("a newer group releases comments from an older one that never finished its 
     await sendAll("newer");
     expect((await inbox()).ids).toEqual([]);
   }
+});
+
+test("a fix that landed keeps its comments when the branch moves on", async () => {
+  type Fixture = ReturnType<typeof fixture>;
+  const landed = async ({ state, sendAll }: Fixture) => {
+    state.pushFails = "unanswered";
+    await sendAll();
+    state.pushFails = "";
+  };
+  const cases: Record<string, (f: Fixture) => Promise<unknown>> = {
+    async "answer lost, then resumed"(f) {
+      await landed(f);
+      f.state.head = next;
+      const stopped = await f.resume();
+      expect(stopped).toMatchObject({ status: "failed", tip: fix });
+      expect(stopped.error).toStartWith("PR moved. Check the branch");
+    },
+    async "answer lost, then restarted"(f) {
+      await landed(f);
+      f.state.head = next;
+      f.db.run(
+        "UPDATE jobs SET state='running',data=json_set(data,'$.job.status','running')"
+      );
+      await f.start().settle();
+    },
+    async "answer lost, then two newer groups and a rebase"(f) {
+      await landed(f);
+      f.state.tip = next;
+      await f.sendAll("second");
+      f.state.commits = [next];
+      await f.sendAll("third");
+    },
+    async "push confirmed, then a commit and a rebase"(f) {
+      f.state.commitOnTop = true;
+      await f.sendAll();
+      f.state.commits = [next];
+      await f.resume();
+      f.state.tip = next;
+      await f.sendAll("newer");
+    },
+    async "push confirmed, but GitHub keeps serving the old head"(f) {
+      f.state.oldHeadReads = 100;
+      await f.sendAll();
+      expect((await f.resume()).error).toContain("still updating");
+      await f.sendAll("newer");
+      f.state.oldHeadReads = 0;
+    },
+  };
+  for (const [name, play] of Object.entries(cases)) {
+    const f = fixture();
+    await play(f);
+    const fixes = f.prepared.filter((p) => p.includes("please fix"));
+    expect([name, (await f.inbox()).ids, fixes.length]).toEqual([name, [], 1]);
+  }
+});
+
+test("a retry during acceptance gets the first request's answer", async () => {
+  const { state, inbox, post, worker } = fixture();
+  const data = {
+    repo: config.repo,
+    pr: 1,
+    id: crypto.randomUUID(),
+    message: "do it",
+    ...(await inbox()),
+  };
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  state.hold = { reached: reached.resolve, until: release.promise };
+  const first = post("send", data);
+  await reached.promise;
+  // On its own the retry would now be refused, because the branch moved.
+  state.head = next;
+  const retry = post("send", data);
+  await inbox();
+  await inbox();
+  release.resolve();
+  expect([(await first).status, (await retry).status]).toEqual([202, 202]);
+  await worker.settle();
 });
 
 test("submitted review summaries are sent once without colliding with other comments", async () => {
